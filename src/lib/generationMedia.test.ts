@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { generationFailureDetail, storedMediaAssetPayload } from './generationMedia';
+import { generationFailureDetail, generationFailureLabel, generationProgressLabel, storedMediaAssetPayload } from './generationMedia';
 import type { GenerationMedia } from '../types';
 
 describe('generation media helpers', () => {
@@ -51,5 +51,14 @@ describe('generation media helpers', () => {
       }),
       'Prompt violates the content policy'
     );
+  });
+
+  it('formats retryable post-generation failure and progress labels distinctly from generation failures', () => {
+    assert.equal(generationFailureLabel({ type: 'video', retryable: false }), 'Failed to generate video');
+    assert.equal(generationFailureLabel({ type: 'video', retryable: true, failedStage: 'upload_video' }), 'Failed to save video');
+    assert.equal(generationFailureLabel({ type: 'video', retryable: true, failedStage: 'download_thumbnail' }), 'Failed to download thumbnail');
+    assert.equal(generationFailureLabel({ type: 'image', retryable: true, failedStage: 'upload_image' }), 'Failed to save image');
+    assert.equal(generationProgressLabel({ type: 'video', status: 'uploading', progress: { label: 'Saving video (retry 2/5)' } }), 'Saving video (retry 2/5)');
+    assert.equal(generationProgressLabel({ type: 'video', status: 'uploading', progress: { label: 'Downloading thumbnail' } }), 'Downloading thumbnail');
   });
 });

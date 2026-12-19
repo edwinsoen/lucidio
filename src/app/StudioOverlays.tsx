@@ -24,6 +24,7 @@ export interface StudioOverlaysProps {
   onCancelDeleteGeneration: () => void;
   onDeleteGeneration: (sceneId: string, generationId: string) => void;
   onDownload: (generation: Generation) => void;
+  onRetryGeneration: (generationId: string) => void;
 }
 
 export function StudioOverlays(props: StudioOverlaysProps) {
@@ -51,6 +52,7 @@ export function StudioOverlays(props: StudioOverlaysProps) {
         onCancelDelete={props.onCancelDeleteGeneration}
         onDelete={props.onDeleteGeneration}
         onDownload={props.onDownload}
+        onRetry={props.onRetryGeneration}
       />}
     </>
   );

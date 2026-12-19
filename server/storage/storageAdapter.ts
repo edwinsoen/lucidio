@@ -4,6 +4,7 @@ export interface PutObjectInput {
   key: string;
   body: Buffer;
   contentType: string;
+  signal?: AbortSignal;
 }
 
 export interface PutObjectResult extends GenerationMedia {}
@@ -28,6 +29,7 @@ export interface GetObjectInput {
   key: string;
   contentType?: string;
   maxBytes?: number;
+  signal?: AbortSignal;
 }
 
 export interface GetObjectResult {

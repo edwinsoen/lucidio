@@ -1,6 +1,14 @@
 import type { CatalogValue } from './modelCatalog.js';
 
 export type GenerationJobStatus = 'queued' | 'running' | 'uploading' | 'complete' | 'failed' | 'cancelled';
+export type PostGenerationStage =
+  | 'download_video'
+  | 'download_thumbnail'
+  | 'extract_thumbnail'
+  | 'upload_video'
+  | 'upload_thumbnail'
+  | 'download_image'
+  | 'upload_image';
 export type MediaProvider = 'byteplus-tos';
 export type PresignPurpose = 'preview' | 'download';
 export type PresignAssetRole = 'primary' | 'thumbnail';
@@ -76,6 +84,18 @@ export interface GenerateRequest {
   sceneId: string | null;
 }
 
+export interface JobRecoveryHint {
+  modelId: string;
+  generationId?: string;
+  providerTask?: GenerationProviderTask;
+  uploadedVideo?: StoredMediaAsset;
+  uploadedThumbnail?: StoredMediaAsset;
+}
+
+export interface RetryJobRequest {
+  recovery?: JobRecoveryHint;
+}
+
 export interface GenerateAcceptedResponse {
   ok: true;
   jobId: string;
@@ -88,6 +108,9 @@ export interface GenerateStatusResponse {
   status: GenerationJobStatus;
   progress?: { label: string; percent?: number };
   error?: string;
+  retryable?: boolean;
+  failedStage?: PostGenerationStage;
+  recovery?: JobRecoveryHint;
   result?: { media: GenerationMedia; usage?: GenerationUsage };
   createdAt: string;
   updatedAt: string;

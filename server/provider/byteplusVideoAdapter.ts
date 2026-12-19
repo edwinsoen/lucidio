@@ -1,8 +1,26 @@
 import { getConfiguredSecret, type BytePlusModelArkConfig } from '../providerConfig.js';
 import type { CatalogValue } from '../modelCatalog.js';
 import type { GenerationUsage } from '../contracts.js';
+import {
+  DEFAULT_POLL_RETRY_POLICY,
+  DEFAULT_POST_GEN_RETRY_POLICY,
+  HttpStatusError,
+  isRetryablePostGenError,
+  isTransientError,
+  isTransientHttpStatus,
+  parseRetryAfterMs,
+  withRetry,
+  type RetryPolicy
+} from '../retry.js';
 import { normalizeProviderUsage } from './usage.js';
-import { VideoProviderError, type VideoGenerationAdapter, type VideoGenerationInput, type VideoGenerationResult, type VideoReferenceInput } from './videoAdapter.js';
+import {
+  VideoProviderError,
+  type CompletedVideoTask,
+  type VideoGenerationAdapter,
+  type VideoGenerationInput,
+  type VideoGenerationResult,
+  type VideoReferenceInput
+} from './videoAdapter.js';
 
 interface BytePlusVideoAdapterOptions {
   pollIntervalMs?: number;
@@ -10,6 +28,8 @@ interface BytePlusVideoAdapterOptions {
   fetchTimeoutMs?: number;
   maxVideoBytes?: number;
   maxThumbnailBytes?: number;
+  retryPolicy?: RetryPolicy;
+  pollRetryPolicy?: RetryPolicy;
 }
 
 interface TaskSnapshot {
@@ -22,12 +42,14 @@ interface TaskSnapshot {
   errorMessage?: string;
 }
 
-const DEFAULTS = {
+const DEFAULTS: Required<BytePlusVideoAdapterOptions> = {
   pollIntervalMs: 1_000,
   pollTimeoutMs: 10 * 60_000,
   fetchTimeoutMs: 2 * 60_000,
   maxVideoBytes: 500 * 1024 * 1024,
-  maxThumbnailBytes: 20 * 1024 * 1024
+  maxThumbnailBytes: 20 * 1024 * 1024,
+  retryPolicy: DEFAULT_POST_GEN_RETRY_POLICY,
+  pollRetryPolicy: DEFAULT_POLL_RETRY_POLICY
 };
 
 export class BytePlusVideoAdapter implements VideoGenerationAdapter {
@@ -38,6 +60,29 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
   }
 
   async generate(input: VideoGenerationInput): Promise<VideoGenerationResult> {
+    const task = await this.generateTask(input);
+    const [video, thumbnail] = await Promise.all([
+      withRetry(() => this.downloadVideo(task, input.signal), {
+        policy: this.options.retryPolicy,
+        signal: input.signal,
+        isRetryable: (error) => isRetryablePostGenError(error, input.signal)
+      }),
+      withRetry(() => this.prepareThumbnail(task, undefined, input.signal), {
+        policy: this.options.retryPolicy,
+        signal: input.signal,
+        isRetryable: (error) => isRetryablePostGenError(error, input.signal)
+      })
+    ]);
+
+    return {
+      video,
+      thumbnail,
+      providerTask: task.providerTask,
+      usage: task.usage
+    };
+  }
+
+  async generateTask(input: VideoGenerationInput): Promise<CompletedVideoTask> {
     const createSnapshot = await this.createTask(input);
     const taskId = createSnapshot.taskId;
     if (!taskId) throw new Error('BytePlus video task response did not include a task id.');
@@ -45,22 +90,46 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
     const finalSnapshot = isSuccessfulStatus(createSnapshot.status) && createSnapshot.videoUrl && createSnapshot.thumbnailUrl
       ? createSnapshot
       : await this.pollTask(taskId, input.signal);
-    if (!finalSnapshot.videoUrl) throw new Error('BytePlus video task completed without a video URL.');
-    if (!finalSnapshot.thumbnailUrl) throw new Error('BytePlus video task completed without a returned last-frame thumbnail URL.');
+    return this.completedTaskFromSnapshot(taskId, input.model.id, finalSnapshot);
+  }
 
-    const [video, thumbnail] = await Promise.all([
-      this.downloadMedia(finalSnapshot.videoUrl, 'video', this.options.maxVideoBytes, input.signal),
-      this.downloadMedia(finalSnapshot.thumbnailUrl, 'thumbnail', this.options.maxThumbnailBytes, input.signal)
-    ]);
-    if (video.contentType !== 'video/mp4') throw new Error(`BytePlus video output content type was ${video.contentType}, expected video/mp4.`);
-    const thumbnailContentType = normalizeImageContentType(thumbnail.contentType);
+  async refreshCompletedTask(taskId: string, modelId: string, signal?: AbortSignal): Promise<CompletedVideoTask> {
+    const snapshot = await withRetry(() => this.retrieveTask(taskId, signal), {
+      policy: this.options.pollRetryPolicy,
+      signal,
+      isRetryable: (error) => isTransientError(error, signal)
+    });
+    if (isFailureStatus(snapshot.status)) {
+      throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage || snapshot.status || 'unknown failure'));
+    }
+    if (!isSuccessfulStatus(snapshot.status)) {
+      throw new Error(`BytePlus video task ${taskId} is not complete (status: ${redact(snapshot.status || 'unknown')}).`);
+    }
+    return this.completedTaskFromSnapshot(taskId, modelId, snapshot);
+  }
 
-    return {
-      video: { bytes: video.bytes, contentType: 'video/mp4', durationSeconds: finalSnapshot.durationSeconds },
-      thumbnail: { bytes: thumbnail.bytes, contentType: thumbnailContentType },
-      providerTask: { provider: 'byteplus', taskId, modelId: input.model.id, completedAt: new Date().toISOString() },
-      usage: finalSnapshot.usage
-    };
+  async downloadVideo(task: CompletedVideoTask, signal?: AbortSignal): Promise<{ bytes: Buffer; contentType: 'video/mp4'; durationSeconds?: number }> {
+    if (task.videoSource.kind === 'inline') {
+      return { bytes: task.videoSource.bytes, contentType: 'video/mp4', durationSeconds: task.durationSeconds };
+    }
+    const video = await this.downloadMedia(task.videoSource.url, 'video', this.options.maxVideoBytes, signal);
+    if (video.contentType !== 'video/mp4') {
+      throw new Error(`BytePlus video output content type was ${video.contentType}, expected video/mp4.`);
+    }
+    return { bytes: video.bytes, contentType: 'video/mp4', durationSeconds: task.durationSeconds };
+  }
+
+  async prepareThumbnail(
+    task: CompletedVideoTask,
+    _videoBytes: Buffer | undefined,
+    signal?: AbortSignal
+  ): Promise<{ bytes: Buffer; contentType: 'image/jpeg' | 'image/png' | 'image/webp' }> {
+    if (task.thumbnailSource.kind !== 'url') {
+      throw new Error('BytePlus video task did not include a returned last-frame thumbnail URL.');
+    }
+    const thumbnail = await this.downloadMedia(task.thumbnailSource.url, 'thumbnail', this.options.maxThumbnailBytes, signal);
+    const contentType = normalizeImageContentType(thumbnail.contentType);
+    return { bytes: thumbnail.bytes, contentType };
   }
 
   async cancel(taskId: string): Promise<void> {
@@ -74,6 +143,18 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
       throw new Error(`BytePlus video task cancel failed before HTTP response: ${safeNetworkError(error)}.`, { cause: error });
     }
     if (!response.ok && response.status !== 404) throw new Error(`BytePlus video task cancel failed (${response.status}).`);
+  }
+
+  private completedTaskFromSnapshot(taskId: string, modelId: string, snapshot: TaskSnapshot): CompletedVideoTask {
+    if (!snapshot.videoUrl) throw new Error('BytePlus video task completed without a video URL.');
+    if (!snapshot.thumbnailUrl) throw new Error('BytePlus video task completed without a returned last-frame thumbnail URL.');
+    return {
+      providerTask: { provider: 'byteplus', taskId, modelId, completedAt: new Date().toISOString() },
+      videoSource: { kind: 'url', url: snapshot.videoUrl },
+      thumbnailSource: { kind: 'url', url: snapshot.thumbnailUrl },
+      durationSeconds: snapshot.durationSeconds,
+      usage: snapshot.usage
+    };
   }
 
   private async createTask(input: VideoGenerationInput): Promise<TaskSnapshot> {
@@ -106,7 +187,11 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error('BytePlus video task polling cancelled.');
       await sleep(this.options.pollIntervalMs, signal);
-      const snapshot = await this.retrieveTask(taskId, signal);
+      const snapshot = await withRetry(() => this.retrieveTask(taskId, signal), {
+        policy: this.options.pollRetryPolicy,
+        signal,
+        isRetryable: (error) => isTransientError(error, signal)
+      });
       last = snapshot;
       if (isFailureStatus(snapshot.status)) throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage || snapshot.status || 'unknown failure'));
       if (isSuccessfulStatus(snapshot.status)) {
@@ -128,7 +213,13 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
       throw new Error(`BytePlus video task retrieve failed before HTTP response: ${safeNetworkError(error)}.`, { cause: error });
     }
     const parsed = await parseJson(response);
-    if (!response.ok) throw new VideoProviderError(safeProviderError(response.status, parsed));
+    if (!response.ok) {
+      const message = safeProviderError(response.status, parsed);
+      if (isTransientHttpStatus(response.status)) {
+        throw new HttpStatusError(message, response.status, parseRetryAfterMs(response.headers.get('retry-after')));
+      }
+      throw new VideoProviderError(message);
+    }
     return taskSnapshot(parsed);
   }
 
@@ -150,7 +241,13 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
       throw new Error(`BytePlus ${label} download failed before HTTP response: ${safeNetworkError(error)}.`, { cause: error });
     }
     try {
-      if (!response.ok) throw new Error(`BytePlus ${label} download failed (${response.status}).`);
+      if (!response.ok) {
+        throw new HttpStatusError(
+          `BytePlus ${label} download failed (${response.status}).`,
+          response.status,
+          parseRetryAfterMs(response.headers.get('retry-after'))
+        );
+      }
       const contentType = response.headers.get('content-type')?.split(';')[0]?.toLowerCase();
       if (!contentType) throw new Error(`BytePlus ${label} download did not include a content-type header.`);
       const normalizedContentType = label === 'video' ? normalizeVideoContentType(contentType) : normalizeImageContentType(contentType);

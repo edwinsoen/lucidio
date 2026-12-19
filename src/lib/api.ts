@@ -1,4 +1,18 @@
-import type { GenerationControls, GenerationMedia, GenerationProgress, GenerationReferenceSelection, GenerationStatus, GenerationUsage, ModelsResponse, PresignAssetRole, ReferenceMedia, StoredMediaAsset } from '../types';
+import type {
+  GenerationControls,
+  GenerationMedia,
+  GenerationProgress,
+  GenerationReferenceSelection,
+  GenerationStatus,
+  GenerationUsage,
+  JobRecoveryHint,
+  ModelsResponse,
+  PostGenerationStage,
+  PresignAssetRole,
+  ReferenceMedia,
+  StoredMediaAsset
+} from '../types';
+import { ClientHttpError } from './retry';
 
 export interface GenerateResponse { ok: boolean; jobId: string; status: GenerationStatus; }
 export interface GenerateStatusResponse {
@@ -7,6 +21,9 @@ export interface GenerateStatusResponse {
   status: GenerationStatus;
   progress?: GenerationProgress;
   error?: string;
+  retryable?: boolean;
+  failedStage?: PostGenerationStage;
+  recovery?: JobRecoveryHint;
   result?: { media: GenerationMedia; usage?: GenerationUsage };
   createdAt: string;
   updatedAt: string;
@@ -27,7 +44,7 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
     let payload: ApiErrorPayload | null = null;
     try { payload = await res.json() as ApiErrorPayload; } catch { payload = null; }
     const message = payload?.details ? `${payload.error ?? res.statusText}: ${payload.details}` : payload?.error ?? `${res.status} ${res.statusText}`;
-    throw new Error(message);
+    throw new ClientHttpError(message, res.status, payload?.code);
   }
   return res.json() as Promise<T>;
 }
@@ -45,7 +62,7 @@ async function blobFetch(url: string, init?: RequestInit): Promise<Blob> {
     let payload: ApiErrorPayload | null = null;
     try { payload = await res.json() as ApiErrorPayload; } catch { payload = null; }
     const message = payload?.details ? `${payload.error ?? res.statusText}: ${payload.details}` : payload?.error ?? `${res.status} ${res.statusText}`;
-    throw new Error(message);
+    throw new ClientHttpError(message, res.status, payload?.code);
   }
   return res.blob();
 }
@@ -76,6 +93,12 @@ export const api = {
   },
   cancel(jobId: string) {
     return jsonFetch<GenerateResponse>(`/api/generate/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
+  },
+  retry(jobId: string, recovery?: JobRecoveryHint) {
+    return jsonFetch<GenerateResponse>(`/api/generate/${encodeURIComponent(jobId)}/retry`, {
+      method: 'POST',
+      body: JSON.stringify(recovery ? { recovery } : {})
+    });
   },
   status(jobId: string) {
     return jsonFetch<GenerateStatusResponse>(`/api/generate/${encodeURIComponent(jobId)}/status`);

@@ -1,4 +1,5 @@
 import { getConfiguredSecret, type GeminiConfig } from '../providerConfig.js';
+import { HttpStatusError, parseRetryAfterMs } from '../retry.js';
 
 export const GEMINI_API_KEY_HEADER = 'x-goog-api-key';
 
@@ -43,14 +44,16 @@ export async function parseJson(response: Response): Promise<unknown> {
 }
 
 /** Fetch a (presigned) reference asset URL and return inline base64 data for the Gemini request body. */
-export async function fetchInlineData(fetchImpl: typeof fetch, url: string, maxBytes = 20 * 1024 * 1024): Promise<{ mimeType: string; data: string }> {
+export async function fetchInlineData(fetchImpl: typeof fetch, url: string, maxBytes = 20 * 1024 * 1024, signal?: AbortSignal): Promise<{ mimeType: string; data: string }> {
   let response: Response;
   try {
-    response = await fetchImpl(url);
+    response = await geminiFetch(fetchImpl, url, { method: 'GET' }, 'Gemini reference download timed out.', signal);
   } catch (error) {
     throw new Error(`Gemini reference download failed before HTTP response: ${safeNetworkError(error)}.`, { cause: error });
   }
-  if (!response.ok) throw new Error(`Gemini reference download failed (${response.status}).`);
+  if (!response.ok) {
+    throw new HttpStatusError(`Gemini reference download failed (${response.status}).`, response.status, parseRetryAfterMs(response.headers.get('retry-after')));
+  }
   const mimeType = response.headers.get('content-type')?.split(';')[0]?.toLowerCase() || 'application/octet-stream';
   const buffer = Buffer.from(await response.arrayBuffer());
   if (buffer.length > maxBytes) throw new Error('Gemini reference asset exceeded the inline size limit.');
@@ -69,7 +72,9 @@ export async function downloadBounded(
 ): Promise<{ bytes: Buffer; contentType: string }> {
   const message = `Gemini ${label} download timed out.`;
   const response = await geminiFetch(fetchImpl, url, { method: 'GET', headers }, message, signal, timeoutMs);
-  if (!response.ok) throw new Error(`Gemini ${label} download failed (${response.status}).`);
+  if (!response.ok) {
+    throw new HttpStatusError(`Gemini ${label} download failed (${response.status}).`, response.status, parseRetryAfterMs(response.headers.get('retry-after')));
+  }
   const contentType = response.headers.get('content-type')?.split(';')[0]?.toLowerCase() || 'application/octet-stream';
   const lengthHeader = response.headers.get('content-length');
   const declaredLength = lengthHeader ? Number(lengthHeader) : undefined;

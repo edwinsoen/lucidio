@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef } from 'react';
 import type { AppState, Generation, GenerationReferenceSelection, ModelCatalog, ReferenceMedia } from '../types';
 import { api, type GenerateStatusResponse } from '../lib/api';
 import { PALS } from '../lib/data';
-import { isImageAsset, isVideoAsset, storedMediaAssetPayload } from '../lib/generationMedia';
+import { isImageAsset, isVideoAsset, postGenerationStageProgressLabel, storedMediaAssetPayload } from '../lib/generationMedia';
 import { modeLabel, modelById, supportsLocalReferenceUpload } from '../lib/modelCatalog';
 import { notifyGenerationComplete, requestGenerationNotificationPermission } from '../lib/notifications';
 import { recordUsage } from '../lib/usageMeter';
 import { defaultReferenceIntent, referenceIntentOptions, validateVideoReferenceCombination } from '../lib/referenceIntents';
+import { ClientHttpError } from '../lib/retry';
 import { nextSequence, queuedGenerationFromControls, type StudioAction } from '../state/studioReducer';
 import type { GenerationEntry } from '../state/studioSelectors';
 import type { UiAction } from '../state/uiReducer';
@@ -31,6 +32,7 @@ export function useGenerationJobs({
   dispatchUi: React.Dispatch<UiAction>;
 }) {
   const resumedJobs = useRef(new Set<string>());
+  const retryingGenerationIds = useRef(new Set<string>());
   const statusStreams = useRef(new Map<string, EventSource>());
   const streamErrorNotified = useRef(new Set<string>());
   const notifiedJobs = useRef(new Set<string>());
@@ -39,7 +41,14 @@ export function useGenerationJobs({
   const lastSequence = useRef(0);
 
   const applyStatus = useCallback((jobId: string, generationId: string, status: GenerateStatusResponse) => {
-    const patch: Partial<Generation> = { status: status.status, progress: status.progress, error: status.error };
+    const patch: Partial<Generation> = {
+      status: status.status,
+      progress: status.progress,
+      error: status.error,
+      retryable: status.status === 'failed' ? Boolean(status.retryable) : undefined,
+      failedStage: status.status === 'failed' ? status.failedStage : undefined,
+      recovery: status.status === 'failed' && status.retryable ? status.recovery : undefined
+    };
     if (status.result?.media) patch.media = status.result.media;
     dispatchStudio({ type: 'patch-generation', generationId, patch });
     if (status.status === 'failed') {
@@ -106,13 +115,14 @@ export function useGenerationJobs({
       } catch {
         source.close();
         statusStreams.current.delete(jobId);
+        const mode = jobNotificationMeta.current.get(jobId)?.mode;
         jobNotificationMeta.current.delete(jobId);
         dispatchStudio({
           type: 'patch-generation',
           generationId,
-          patch: { status: 'failed', error: failureLabel(jobNotificationMeta.current.get(jobId)?.mode) }
+          patch: { status: 'failed', error: failureLabel(mode) }
         });
-        dispatchUi({ type: 'api-status', apiStatus: failureLabel(jobNotificationMeta.current.get(jobId)?.mode) });
+        dispatchUi({ type: 'api-status', apiStatus: failureLabel(mode) });
       }
     });
     source.onerror = () => {
@@ -214,6 +224,58 @@ export function useGenerationJobs({
     }
   }, [dispatchStudio, dispatchUi, genIndex, modelCatalog, state, subscribeJob]);
 
+  const retryGeneration = useCallback(async (generationId: string): Promise<boolean> => {
+    if (retryingGenerationIds.current.has(generationId)) return false;
+    const generation = genIndex.get(generationId)?.generation;
+    if (!generation || generation.status !== 'failed' || !generation.retryable || !generation.jobId) return false;
+
+    retryingGenerationIds.current.add(generationId);
+    dispatchUi({ type: 'api-status', apiStatus: '' });
+    try {
+      const response = await api.retry(generation.jobId, generation.recovery);
+      const nextJobId = response.jobId || generation.jobId;
+      const existingStream = statusStreams.current.get(nextJobId);
+      if (existingStream) {
+        existingStream.close();
+        statusStreams.current.delete(nextJobId);
+      }
+      notifiedJobs.current.delete(nextJobId);
+      resumedJobs.current.add(nextJobId);
+      jobNotificationMeta.current.set(nextJobId, {
+        generationId: generation.id,
+        mode: generation.type,
+        modelId: generation.modelId,
+        prompt: generation.prompt
+      });
+      dispatchStudio({
+        type: 'patch-generation',
+        generationId: generation.id,
+        patch: {
+          jobId: nextJobId,
+          status: 'uploading',
+          progress: { label: postGenerationStageProgressLabel(generation.failedStage, generation.type) },
+          error: undefined,
+          retryable: undefined,
+          failedStage: undefined
+        }
+      });
+      subscribeJob(nextJobId, generation.id);
+      return true;
+    } catch (error) {
+      if (error instanceof ClientHttpError && (error.status === 404 || error.status === 410 || error.status === 400)) {
+        dispatchStudio({
+          type: 'patch-generation',
+          generationId: generation.id,
+          patch: { retryable: false, recovery: undefined }
+        });
+      }
+      dispatchUi({ type: 'api-status', apiStatus: `Retry failed (${error instanceof Error ? error.message : 'unknown error'})` });
+      return false;
+    } finally {
+      retryingGenerationIds.current.delete(generationId);
+    }
+  }, [dispatchStudio, dispatchUi, genIndex, subscribeJob]);
+
   const toggleReference = useCallback((generationId: string) => {
     const selected = genIndex.get(generationId)?.generation;
     const adding = !state.refIds.includes(generationId);
@@ -233,5 +295,5 @@ export function useGenerationJobs({
     dispatchStudio({ type: 'toggle-reference', generationId, intent: intent! });
   }, [dispatchStudio, dispatchUi, genIndex, modelCatalog, state.ctl.mode, state.ctl.modelId, state.refIds]);
 
-  return { generate, toggleReference };
+  return { generate, retryGeneration, toggleReference };
 }

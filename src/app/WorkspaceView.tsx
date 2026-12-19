@@ -34,6 +34,7 @@ export interface WorkspaceViewProps {
   onCancelDeleteGeneration: () => void;
   onDeleteGeneration: (sceneId: string, generationId: string) => void;
   onDownload: (generation: Generation) => void;
+  onRetryGeneration: (generationId: string) => void;
   onResolveMediaUrl: ResolveMediaUrl;
   onAddScene: () => void;
   onCreateInScene: (sceneId: string) => void;
@@ -89,6 +90,7 @@ export function WorkspaceView(props: WorkspaceViewProps) {
               onCancelDeleteGen={props.onCancelDeleteGeneration}
               onDeleteGen={props.onDeleteGeneration}
               onDownload={props.onDownload}
+              onRetryGen={props.onRetryGeneration}
               mediaUrls={mediaUrls}
               onResolveMediaUrl={props.onResolveMediaUrl}
             />

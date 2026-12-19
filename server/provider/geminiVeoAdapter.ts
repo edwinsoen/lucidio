@@ -1,8 +1,26 @@
 import type { GeminiConfig } from '../providerConfig.js';
 import type { CatalogValue } from '../modelCatalog.js';
 import type { GenerationUsage } from '../contracts.js';
+import {
+  DEFAULT_POLL_RETRY_POLICY,
+  DEFAULT_POST_GEN_RETRY_POLICY,
+  HttpStatusError,
+  isRetryablePostGenError,
+  isTransientError,
+  isTransientHttpStatus,
+  parseRetryAfterMs,
+  withRetry,
+  type RetryPolicy
+} from '../retry.js';
 import { normalizeProviderUsage } from './usage.js';
-import { VideoProviderError, type VideoGenerationAdapter, type VideoGenerationInput, type VideoGenerationResult, type VideoReferenceInput } from './videoAdapter.js';
+import {
+  VideoProviderError,
+  type CompletedVideoTask,
+  type VideoGenerationAdapter,
+  type VideoGenerationInput,
+  type VideoGenerationResult,
+  type VideoReferenceInput
+} from './videoAdapter.js';
 import { extractVideoThumbnail, type VideoThumbnail } from './videoThumbnail.js';
 import {
   GEMINI_API_KEY_HEADER, asRecord, downloadBounded, fetchInlineData, geminiAuthHeaders, geminiFetch,
@@ -16,13 +34,17 @@ interface GeminiVeoAdapterOptions {
   pollTimeoutMs?: number;
   maxVideoBytes?: number;
   extractThumbnail?: (mp4Bytes: Buffer) => Promise<VideoThumbnail>;
+  retryPolicy?: RetryPolicy;
+  pollRetryPolicy?: RetryPolicy;
 }
 
 const DEFAULTS: Required<GeminiVeoAdapterOptions> = {
   pollIntervalMs: 5_000,
   pollTimeoutMs: 10 * 60_000,
   maxVideoBytes: 500 * 1024 * 1024,
-  extractThumbnail: extractVideoThumbnail
+  extractThumbnail: extractVideoThumbnail,
+  retryPolicy: DEFAULT_POST_GEN_RETRY_POLICY,
+  pollRetryPolicy: DEFAULT_POLL_RETRY_POLICY
 };
 const VEO_DURATIONS = [4, 6, 8];
 
@@ -49,25 +71,75 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
   }
 
   async generate(input: VideoGenerationInput): Promise<VideoGenerationResult> {
+    const task = await this.generateTask(input);
+    const video = await withRetry(() => this.downloadVideo(task, input.signal), {
+      policy: this.options.retryPolicy,
+      signal: input.signal,
+      isRetryable: (error) => isRetryablePostGenError(error, input.signal)
+    });
+    const thumbnail = await withRetry(() => this.prepareThumbnail(task, video.bytes, input.signal), {
+      policy: this.options.retryPolicy,
+      signal: input.signal,
+      isRetryable: (error) => isRetryablePostGenError(error, input.signal)
+    });
+    return {
+      video,
+      thumbnail,
+      providerTask: task.providerTask,
+      usage: task.usage
+    };
+  }
+
+  async generateTask(input: VideoGenerationInput): Promise<CompletedVideoTask> {
     const operationName = await this.createOperation(input);
     input.onTaskCreated?.(operationName);
     const snapshot = await this.pollOperation(operationName, input.signal);
+    return this.completedTaskFromSnapshot(operationName, input.model.id, snapshot);
+  }
 
-    let videoBytes: Buffer;
+  async refreshCompletedTask(taskId: string, modelId: string, signal?: AbortSignal): Promise<CompletedVideoTask> {
+    const snapshot = await withRetry(() => this.retrieveOperation(taskId, signal), {
+      policy: this.options.pollRetryPolicy,
+      signal,
+      isRetryable: (error) => isTransientError(error, signal)
+    });
+    if (snapshot.errorMessage) throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage));
+    if (!snapshot.done) throw new Error(`Veo operation ${taskId} is not complete.`);
+    return this.completedTaskFromSnapshot(taskId, modelId, snapshot);
+  }
+
+  async downloadVideo(task: CompletedVideoTask, signal?: AbortSignal): Promise<{ bytes: Buffer; contentType: 'video/mp4'; durationSeconds?: number }> {
+    if (task.videoSource.kind === 'inline') {
+      return { bytes: task.videoSource.bytes, contentType: 'video/mp4', durationSeconds: task.durationSeconds };
+    }
+    const downloaded = await downloadBounded(this.fetchImpl, task.videoSource.url, this.downloadHeaders(), 'video', this.options.maxVideoBytes, signal);
+    return { bytes: downloaded.bytes, contentType: 'video/mp4', durationSeconds: task.durationSeconds };
+  }
+
+  async prepareThumbnail(
+    _task: CompletedVideoTask,
+    videoBytes: Buffer | undefined,
+    _signal?: AbortSignal
+  ): Promise<{ bytes: Buffer; contentType: 'image/jpeg' | 'image/png' | 'image/webp'; width?: number; height?: number }> {
+    if (!videoBytes) throw new Error('Veo thumbnail extraction requires downloaded video bytes.');
+    const thumbnail = await this.options.extractThumbnail(videoBytes);
+    return { bytes: thumbnail.bytes, contentType: thumbnail.contentType, width: thumbnail.width, height: thumbnail.height };
+  }
+
+  private completedTaskFromSnapshot(operationName: string, modelId: string, snapshot: OperationSnapshot): CompletedVideoTask {
+    let videoSource: CompletedVideoTask['videoSource'];
     if (snapshot.videoBytes) {
-      videoBytes = Buffer.from(snapshot.videoBytes, 'base64');
+      videoSource = { kind: 'inline', bytes: Buffer.from(snapshot.videoBytes, 'base64'), contentType: 'video/mp4' };
     } else if (snapshot.videoUri) {
-      const downloaded = await downloadBounded(this.fetchImpl, snapshot.videoUri, this.downloadHeaders(), 'video', this.options.maxVideoBytes, input.signal);
-      videoBytes = downloaded.bytes;
+      videoSource = { kind: 'url', url: snapshot.videoUri };
     } else {
       throw new Error('Veo operation completed without a video URI or inline video bytes.');
     }
-
-    const thumbnail = await this.options.extractThumbnail(videoBytes);
     return {
-      video: { bytes: videoBytes, contentType: 'video/mp4', durationSeconds: snapshot.durationSeconds },
-      thumbnail: { bytes: thumbnail.bytes, contentType: thumbnail.contentType, width: thumbnail.width, height: thumbnail.height },
-      providerTask: { provider: 'gemini', taskId: operationName, modelId: input.model.id, completedAt: new Date().toISOString() },
+      providerTask: { provider: 'gemini', taskId: operationName, modelId, completedAt: new Date().toISOString() },
+      videoSource,
+      thumbnailSource: { kind: 'extract_from_video' },
+      durationSeconds: snapshot.durationSeconds,
       usage: snapshot.usage
     };
   }
@@ -97,7 +169,11 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error('Veo operation polling cancelled.');
       await sleep(this.options.pollIntervalMs, signal);
-      const snapshot = await this.retrieveOperation(operationName, signal);
+      const snapshot = await withRetry(() => this.retrieveOperation(operationName, signal), {
+        policy: this.options.pollRetryPolicy,
+        signal,
+        isRetryable: (error) => isTransientError(error, signal)
+      });
       if (snapshot.errorMessage) throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage));
       if (snapshot.done) {
         if (!snapshot.videoUri && !snapshot.videoBytes) throw new Error('Veo operation reported done without a video result.');
@@ -118,7 +194,13 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
       throw new Error(`Veo operation retrieve failed before HTTP response: ${safeNetworkError(error)}.`, { cause: error });
     }
     const parsed = await parseJson(response);
-    if (!response.ok) throw new VideoProviderError(safeProviderError(response.status, parsed));
+    if (!response.ok) {
+      const message = safeProviderError(response.status, parsed);
+      if (isTransientHttpStatus(response.status)) {
+        throw new HttpStatusError(message, response.status, parseRetryAfterMs(response.headers.get('retry-after')));
+      }
+      throw new VideoProviderError(message);
+    }
     return operationSnapshot(parsed);
   }
 
@@ -126,7 +208,7 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
     const instance: Record<string, unknown> = { prompt: input.prompt };
     const referenceImages: Array<Record<string, unknown>> = [];
     for (const reference of input.references) {
-      const inline = await this.referenceInline(reference);
+      const inline = await this.referenceInline(reference, input.signal);
       if (!inline) continue;
       if (reference.intent === 'first_frame') instance.image = { inlineData: inline };
       else if (reference.intent === 'last_frame') instance.lastFrame = { inlineData: inline };
@@ -136,9 +218,13 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
     return instance;
   }
 
-  private async referenceInline(reference: VideoReferenceInput): Promise<{ mimeType: string; data: string } | undefined> {
+  private async referenceInline(reference: VideoReferenceInput, signal?: AbortSignal): Promise<{ mimeType: string; data: string } | undefined> {
     if (!reference.contentType.startsWith('image/')) return undefined;
-    return fetchInlineData(this.fetchImpl, reference.url);
+    return withRetry(() => fetchInlineData(this.fetchImpl, reference.url, undefined, signal), {
+      policy: this.options.pollRetryPolicy,
+      signal,
+      isRetryable: (error) => isTransientError(error, signal)
+    });
   }
 
   private downloadHeaders(): Record<string, string> {

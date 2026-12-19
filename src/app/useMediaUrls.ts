@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Generation, PresignAssetRole } from '../types';
 import { api } from '../lib/api';
 import { generationFilename, mediaAssetForRole, mediaUrlCacheKey } from '../lib/generationMedia';
+import { withClientRetry } from '../lib/retry';
 import { readCachedThumbnail, writeCachedThumbnail } from '../lib/thumbnailCache';
 import type { UiAction } from '../state/uiReducer';
 
@@ -24,7 +25,7 @@ export function useMediaUrls(dispatchUi: React.Dispatch<UiAction>) {
   const [mediaUrls, setMediaUrls] = useState<MediaUrlCache>({});
   const mediaUrlsRef = useRef<MediaUrlCache>({});
   const objectUrlsRef = useRef(new Map<string, string>());
-  const thumbnailRequestsRef = useRef(new Map<string, Promise<string | null>>());
+  const inflightRequestsRef = useRef(new Map<string, Promise<string | null>>());
   const expiryTimersRef = useRef(new Map<string, number>());
 
   useEffect(() => () => {
@@ -74,7 +75,7 @@ export function useMediaUrls(dispatchUi: React.Dispatch<UiAction>) {
     const cached = mediaUrlsRef.current[cacheKey];
     if (purpose === 'thumbnail') {
       if (!force && cached?.key === asset.key && cached.purpose === 'thumbnail' && isUsable(cached)) return cached.url;
-      const existing = thumbnailRequestsRef.current.get(cacheKey);
+      const existing = inflightRequestsRef.current.get(cacheKey);
       if (existing) return existing;
       const request = (async () => {
         try {
@@ -84,26 +85,38 @@ export function useMediaUrls(dispatchUi: React.Dispatch<UiAction>) {
             setCacheEntry(cacheKey, { url, key: asset.key, role, purpose: 'thumbnail' });
             return url;
           }
-          const blob = await api.thumbnail({ key: asset.key, contentType: asset.contentType, assetRole: role });
+          const blob = await withClientRetry(() => api.thumbnail({ key: asset.key, contentType: asset.contentType, assetRole: role }));
           void writeCachedThumbnail(asset, blob).catch(() => undefined);
           const url = rememberObjectUrl(cacheKey, blob);
           setCacheEntry(cacheKey, { url, key: asset.key, role, purpose: 'thumbnail' });
           return url;
         } catch {
-          const signed = await api.presign({ key: asset.key, purpose: 'preview', filename: generationFilename(generation), contentType: asset.contentType, assetRole: role });
+          const signed = await withClientRetry(() => api.presign({ key: asset.key, purpose: 'preview', filename: generationFilename(generation), contentType: asset.contentType, assetRole: role }));
           setCacheEntry(cacheKey, { url: signed.url, expiresAt: signed.expiresAt, key: asset.key, role, purpose: 'thumbnail' });
           return signed.url;
         } finally {
-          thumbnailRequestsRef.current.delete(cacheKey);
+          inflightRequestsRef.current.delete(cacheKey);
         }
       })();
-      thumbnailRequestsRef.current.set(cacheKey, request);
+      inflightRequestsRef.current.set(cacheKey, request);
       return request;
     }
     if (!force && purpose === 'preview' && cached?.key === asset.key && isUsable(cached)) return cached.url;
-    const signed = await api.presign({ key: asset.key, purpose, filename: generationFilename(generation), contentType: asset.contentType, assetRole: role });
-    if (purpose === 'preview') setCacheEntry(cacheKey, { url: signed.url, expiresAt: signed.expiresAt, key: asset.key, role, purpose: 'preview' });
-    return signed.url;
+    if (purpose === 'preview') {
+      const existing = inflightRequestsRef.current.get(cacheKey);
+      if (existing) return existing;
+    }
+    const request = (async () => {
+      try {
+        const signed = await withClientRetry(() => api.presign({ key: asset.key, purpose, filename: generationFilename(generation), contentType: asset.contentType, assetRole: role }));
+        if (purpose === 'preview') setCacheEntry(cacheKey, { url: signed.url, expiresAt: signed.expiresAt, key: asset.key, role, purpose: 'preview' });
+        return signed.url;
+      } finally {
+        if (purpose === 'preview') inflightRequestsRef.current.delete(cacheKey);
+      }
+    })();
+    if (purpose === 'preview') inflightRequestsRef.current.set(cacheKey, request);
+    return request;
   }, [rememberObjectUrl, setCacheEntry]);
 
   const download = useCallback(async (generation: Generation) => {

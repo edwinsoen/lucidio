@@ -1,5 +1,5 @@
 import type { CatalogValue, ModelCatalogEntry } from '../modelCatalog.js';
-import type { GenerationMediaKind, GenerationUsage, VideoReferenceIntent } from '../contracts.js';
+import type { GenerationMediaKind, GenerationProviderTask, GenerationUsage, VideoReferenceIntent } from '../contracts.js';
 
 export class VideoProviderError extends Error {
   constructor(readonly publicMessage: string, options?: ErrorOptions) {
@@ -30,11 +30,27 @@ export interface VideoGenerationInput {
 export interface VideoGenerationResult {
   video: { bytes: Buffer; contentType: 'video/mp4'; durationSeconds?: number };
   thumbnail: { bytes: Buffer; contentType: 'image/jpeg' | 'image/png' | 'image/webp'; width?: number; height?: number };
-  providerTask: { provider: 'byteplus' | 'gemini'; taskId: string; modelId: string; completedAt?: string };
+  providerTask: GenerationProviderTask;
+  usage?: GenerationUsage;
+}
+
+export interface CompletedVideoTask {
+  providerTask: GenerationProviderTask;
+  videoSource:
+    | { kind: 'url'; url: string; waitForFileId?: string }
+    | { kind: 'inline'; bytes: Buffer; contentType: 'video/mp4' };
+  thumbnailSource:
+    | { kind: 'url'; url: string }
+    | { kind: 'extract_from_video' };
+  durationSeconds?: number;
   usage?: GenerationUsage;
 }
 
 export interface VideoGenerationAdapter {
   generate(input: VideoGenerationInput): Promise<VideoGenerationResult>;
+  generateTask?(input: VideoGenerationInput): Promise<CompletedVideoTask>;
+  refreshCompletedTask?(taskId: string, modelId: string, signal?: AbortSignal): Promise<CompletedVideoTask>;
+  downloadVideo?(task: CompletedVideoTask, signal?: AbortSignal): Promise<{ bytes: Buffer; contentType: 'video/mp4'; durationSeconds?: number }>;
+  prepareThumbnail?(task: CompletedVideoTask, videoBytes: Buffer | undefined, signal?: AbortSignal): Promise<{ bytes: Buffer; contentType: 'image/jpeg' | 'image/png' | 'image/webp'; width?: number; height?: number }>;
   cancel?(taskId: string): Promise<void>;
 }

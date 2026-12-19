@@ -1,15 +1,24 @@
-import type { Generation, GenerationStatus, PresignAssetRole, StoredMediaAsset } from '../types';
+import type { Generation, GenerationStatus, PostGenerationStage, PresignAssetRole, StoredMediaAsset } from '../types';
 
 const allowedProgressLabels = new Set([
   'Creating task',
   'Queued',
   'Generating image',
   'Generating video',
+  'Downloading image',
+  'Downloading video',
+  'Downloading thumbnail',
+  'Extracting thumbnail',
+  'Fetching video result',
+  'Resuming video',
   'Saving image',
   'Saving video',
+  'Saving thumbnail',
   'Failed to generate image',
   'Failed to generate video'
 ]);
+
+const allowedUploadingProgressPattern = /^(?:Downloading (?:image|video|thumbnail)|Extracting thumbnail|Fetching video result|Resuming video|Saving (?:image|video|thumbnail))(?:\s+\(retry \d+\/\d+\))?$/;
 
 export function isImageAsset(asset: StoredMediaAsset | undefined): boolean {
   return Boolean(asset?.contentType.toLowerCase().startsWith('image/'));
@@ -59,11 +68,38 @@ export function generationStatusLabel(status: GenerationStatus | undefined): str
   return status[0].toUpperCase() + status.slice(1);
 }
 
-export function generationFailureLabel(generation: Pick<Generation, 'type'>): string {
+export function postGenerationStageFailureLabel(stage: PostGenerationStage | undefined, mode: Generation['type']): string {
+  switch (stage) {
+    case 'download_video': return 'Failed to download video';
+    case 'download_thumbnail': return 'Failed to download thumbnail';
+    case 'extract_thumbnail': return 'Failed to extract thumbnail';
+    case 'upload_video': return 'Failed to save video';
+    case 'upload_thumbnail': return 'Failed to save thumbnail';
+    case 'download_image': return 'Failed to download image';
+    case 'upload_image': return 'Failed to save image';
+    default: return `Failed to save ${mode}`;
+  }
+}
+
+export function postGenerationStageProgressLabel(stage: PostGenerationStage | undefined, mode: Generation['type']): string {
+  switch (stage) {
+    case 'download_video': return 'Downloading video';
+    case 'download_thumbnail': return 'Downloading thumbnail';
+    case 'extract_thumbnail': return 'Extracting thumbnail';
+    case 'upload_video': return 'Saving video';
+    case 'upload_thumbnail': return 'Saving thumbnail';
+    case 'download_image': return 'Downloading image';
+    case 'upload_image': return 'Saving image';
+    default: return `Saving ${mode}`;
+  }
+}
+
+export function generationFailureLabel(generation: Pick<Generation, 'type' | 'retryable' | 'failedStage'>): string {
+  if (generation.retryable) return postGenerationStageFailureLabel(generation.failedStage, generation.type);
   return `Failed to generate ${generation.type}`;
 }
 
-export function generationFailureDetail(generation: Pick<Generation, 'type' | 'error'>): string {
+export function generationFailureDetail(generation: Pick<Generation, 'type' | 'error' | 'retryable' | 'failedStage'>): string {
   return sanitizeGenerationErrorDetail(generation.error) || generationFailureLabel(generation);
 }
 
@@ -84,9 +120,13 @@ export function sanitizeGenerationErrorDetail(error: string | undefined): string
     .trim();
 }
 
-export function generationProgressLabel(generation: Pick<Generation, 'type' | 'status' | 'progress'>): string {
+export function generationProgressLabel(generation: Pick<Generation, 'type' | 'status' | 'progress' | 'retryable' | 'failedStage'>): string {
   if (generation.status === 'queued') return 'Queued';
-  if (generation.status === 'uploading') return `Saving ${generation.type}`;
+  if (generation.status === 'uploading') {
+    const label = generation.progress?.label;
+    if (label && allowedUploadingProgressPattern.test(label)) return label;
+    return `Saving ${generation.type}`;
+  }
   if (generation.status === 'failed') return generationFailureLabel(generation);
   if (generation.status === 'running') {
     const label = generation.progress?.label;

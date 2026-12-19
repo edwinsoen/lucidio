@@ -1,7 +1,15 @@
 import express from 'express';
 import path from 'node:path';
 import sharp from 'sharp';
-import { apiError, type PresignRequest, type ThumbnailRequest } from './contracts.js';
+import {
+  apiError,
+  type JobRecoveryHint,
+  type PostGenerationStage,
+  type PresignRequest,
+  type RetryJobRequest,
+  type StoredMediaAsset,
+  type ThumbnailRequest
+} from './contracts.js';
 import { catalogErrorResponse, loadModelCatalog, type ModelCatalog, type ModelCatalogEntry, type ModelsResponse } from './modelCatalog.js';
 import { BytePlusImageAdapter } from './provider/byteplusImageAdapter.js';
 import { BytePlusVideoAdapter } from './provider/byteplusVideoAdapter.js';
@@ -9,11 +17,20 @@ import { GeminiImageAdapter } from './provider/geminiImageAdapter.js';
 import { GeminiVeoAdapter } from './provider/geminiVeoAdapter.js';
 import { GeminiOmniFlashAdapter } from './provider/geminiOmniFlashAdapter.js';
 import type { ImageGenerationAdapter } from './provider/imageAdapter.js';
-import { VideoProviderError, type VideoGenerationAdapter, type VideoReferenceInput } from './provider/videoAdapter.js';
+import { VideoProviderError, type CompletedVideoTask, type VideoGenerationAdapter, type VideoReferenceInput } from './provider/videoAdapter.js';
 import { endpointRefForModel, geminiConfigOrThrow, hasConfiguredModel, loadProviderConfig, ProviderConfigError, type ProviderConfig } from './providerConfig.js';
 import { RequestValidationError, supportedReferenceIntentsForModel, validateGenerateRequest } from './generationValidation.js';
-import { JobStore } from './jobs.js';
-import { assertContentTypeMatchesKey, contentTypeForKey, createGenerationObjectKey, createReferenceObjectKey, filenameForKey, isImageContentType, isVideoContentType, validateObjectKey } from './mediaKeys.js';
+import { JobStore, type ImageJobCheckpoint, type VideoJobCheckpoint } from './jobs.js';
+import { assertContentTypeMatchesKey, contentTypeForKey, createGenerationObjectKey, createReferenceObjectKey, isImageContentType, isVideoContentType, validateObjectKey } from './mediaKeys.js';
+import {
+  DEFAULT_MEDIA_RETRY_POLICY,
+  DEFAULT_POST_GEN_RETRY_POLICY,
+  HttpStatusError,
+  isRetryablePostGenError,
+  isUrlExpiryHttpStatus,
+  withRetry,
+  type RetryPolicy
+} from './retry.js';
 import { BytePlusTosStorageAdapter } from './storage/byteplusTosStorage.js';
 import type { ObjectStorageAdapter } from './storage/storageAdapter.js';
 
@@ -33,8 +50,16 @@ export interface AppDependencies {
   logger?: Pick<Console, 'info' | 'warn' | 'error'>;
   staticDir?: string;
   production?: boolean;
+  retryPolicy?: RetryPolicy;
+  mediaRetryPolicy?: RetryPolicy;
 }
 
+class PostGenerationStageError extends Error {
+  constructor(readonly stage: PostGenerationStage, readonly causeError: unknown) {
+    super(describeError(causeError), { cause: causeError });
+    this.name = 'PostGenerationStageError';
+  }
+}
 
 function isSupportedEndpoint(model: ModelCatalogEntry): boolean {
   if (model.provider === 'gemini') {
@@ -56,7 +81,9 @@ export function createApp(deps: AppDependencies = {}) {
   app.use(express.json({ limit: '1mb' }));
   const jobs = deps.jobStore ?? new JobStore();
   const logger = deps.logger ?? console;
-  const activeVideoJobs = new Map<string, { controller: AbortController; taskId?: string; cancelProvider?: (taskId: string) => Promise<void> }>();
+  const postGenRetryPolicy = deps.retryPolicy ?? DEFAULT_POST_GEN_RETRY_POLICY;
+  const mediaRetryPolicy = deps.mediaRetryPolicy ?? DEFAULT_MEDIA_RETRY_POLICY;
+  const activeJobs = new Map<string, { controller: AbortController; taskId?: string; cancelProvider?: (taskId: string) => Promise<void> }>();
 
   app.use('/api', (req, res, next) => {
     const started = Date.now();
@@ -78,16 +105,20 @@ export function createApp(deps: AppDependencies = {}) {
   function imageAdapter(model: ModelCatalogEntry): ImageGenerationAdapter {
     if (deps.imageAdapter) return deps.imageAdapter;
     const cfg = config();
-    return model.provider === 'gemini' ? new GeminiImageAdapter(geminiConfigOrThrow(cfg)) : new BytePlusImageAdapter(byteplusModelArk(cfg));
+    return model.provider === 'gemini'
+      ? new GeminiImageAdapter(geminiConfigOrThrow(cfg))
+      : new BytePlusImageAdapter(byteplusModelArk(cfg), fetch, { retryPolicy: postGenRetryPolicy });
   }
   function videoAdapter(model: ModelCatalogEntry): VideoGenerationAdapter {
     if (deps.videoAdapter) return deps.videoAdapter;
     const cfg = config();
     if (model.provider === 'gemini') {
       const gemini = geminiConfigOrThrow(cfg);
-      return model.family === 'omni-flash' ? new GeminiOmniFlashAdapter(gemini) : new GeminiVeoAdapter(gemini);
+      return model.family === 'omni-flash'
+        ? new GeminiOmniFlashAdapter(gemini, fetch, { retryPolicy: postGenRetryPolicy })
+        : new GeminiVeoAdapter(gemini, fetch, { retryPolicy: postGenRetryPolicy });
     }
-    return new BytePlusVideoAdapter(byteplusModelArk(cfg));
+    return new BytePlusVideoAdapter(byteplusModelArk(cfg), fetch, { retryPolicy: postGenRetryPolicy });
   }
 
   app.get('/api/models', (_req, res) => {
@@ -126,7 +157,10 @@ export function createApp(deps: AppDependencies = {}) {
       }
       const cfg = config();
       const key = createReferenceObjectKey(cfg.storage.byteplusTos.keyPrefix, contentType);
-      const media = await storage().putObject({ key, body, contentType });
+      const media = await withRetry(
+        () => storage().putObject({ key, body, contentType }),
+        { policy: mediaRetryPolicy, isRetryable: (error) => isRetryablePostGenError(error) }
+      );
       res.status(201).json({ ok: true, media: { ...media, kind: 'image', role: 'primary', width, height } });
     } catch (error) {
       respondKnownError(res, error);
@@ -142,11 +176,11 @@ export function createApp(deps: AppDependencies = {}) {
       const job = jobs.create();
       logger.info(`[job:${job.id}] accepted model=${validated.model.id} modality=${validated.model.modality} references=${validated.references.length}`);
       res.status(202).json({ ok: true, jobId: job.id, status: job.status });
+      const controller = new AbortController();
       let runner: Promise<void>;
       if (validated.model.modality === 'video') {
         const adapter = videoAdapter(validated.model);
-        const controller = new AbortController();
-        activeVideoJobs.set(job.id, { controller, cancelProvider: adapter.cancel?.bind(adapter) });
+        activeJobs.set(job.id, { controller, cancelProvider: adapter.cancel?.bind(adapter) });
         runner = runVideoJob({
           jobs,
           jobId: job.id,
@@ -156,14 +190,30 @@ export function createApp(deps: AppDependencies = {}) {
           videoAdapter: adapter,
           keyPrefix: cfg.storage.byteplusTos.keyPrefix,
           logger,
+          retryPolicy: postGenRetryPolicy,
+          mediaRetryPolicy,
           signal: controller.signal,
           onTaskCreated: (taskId) => {
-            const active = activeVideoJobs.get(job.id);
+            const active = activeJobs.get(job.id);
             if (active) active.taskId = taskId;
           }
-        }).finally(() => activeVideoJobs.delete(job.id));
+        }).finally(() => activeJobs.delete(job.id));
       } else {
-        runner = runImageJob({ jobs, jobId: job.id, validated, endpointId, storage: storage(), imageAdapter: imageAdapter(validated.model), keyPrefix: cfg.storage.byteplusTos.keyPrefix, logger });
+        const adapter = imageAdapter(validated.model);
+        activeJobs.set(job.id, { controller });
+        runner = runImageJob({
+          jobs,
+          jobId: job.id,
+          validated,
+          endpointId,
+          storage: storage(),
+          imageAdapter: adapter,
+          keyPrefix: cfg.storage.byteplusTos.keyPrefix,
+          logger,
+          retryPolicy: postGenRetryPolicy,
+          mediaRetryPolicy,
+          signal: controller.signal
+        }).finally(() => activeJobs.delete(job.id));
       }
       void runner.catch((error) => {
         safeFailJob(jobs, job.id, validated.model.modality, error, logger);
@@ -173,13 +223,184 @@ export function createApp(deps: AppDependencies = {}) {
     }
   });
 
+  app.post('/api/generate/:jobId/retry', (req, res) => {
+    try {
+      const jobId = req.params.jobId;
+      const body = (req.body ?? {}) as RetryJobRequest;
+      const existing = jobs.get(jobId);
+
+      if (existing) {
+        if (existing.status === 'queued' || existing.status === 'running' || existing.status === 'uploading') {
+          return res.status(409).json(apiError('Job already in progress', 'Wait for the active attempt to finish before retrying.', 'conflict'));
+        }
+        if (existing.status !== 'failed' || !existing.retryable) {
+          return res.status(400).json(apiError('Job cannot be retried', 'Only failed post-generation steps can be retried without regenerating.', 'not_retryable'));
+        }
+        if (existing.checkpoint) {
+          const checkpoint = existing.checkpoint;
+          const currentCatalog = catalog();
+          const model = currentCatalog.models.find((item) => item.id === checkpoint.modelId);
+          if (!model && !(checkpoint.modality === 'video' ? deps.videoAdapter : deps.imageAdapter)) {
+            throw new RequestValidationError('Unknown model', `Model ${checkpoint.modelId} is no longer available in the catalog.`);
+          }
+
+          const startLabel = stageInProgressLabel(existing.failedStage, checkpoint.modality);
+          jobs.patch(jobId, {
+            status: 'uploading',
+            progress: { label: startLabel },
+            error: undefined,
+            retryable: undefined,
+            failedStage: undefined,
+            cancelled: false
+          });
+          logger.info(`[job:${jobId}] manual-retry modality=${checkpoint.modality} fromStage=${existing.failedStage ?? 'remaining'}`);
+          res.status(202).json({ ok: true, jobId, status: 'uploading' });
+
+          const controller = new AbortController();
+          activeJobs.set(jobId, { controller });
+          const runner = checkpoint.modality === 'video'
+            ? finalizeVideoJob({
+                jobs,
+                jobId,
+                checkpoint,
+                storage: storage(),
+                videoAdapter: model ? videoAdapter(model) : deps.videoAdapter!,
+                logger,
+                retryPolicy: postGenRetryPolicy,
+                signal: controller.signal
+              }).finally(() => activeJobs.delete(jobId))
+            : finalizeImageJob({
+                jobs,
+                jobId,
+                checkpoint,
+                storage: storage(),
+                imageAdapter: model ? imageAdapter(model) : deps.imageAdapter!,
+                logger,
+                retryPolicy: postGenRetryPolicy,
+                signal: controller.signal
+              }).finally(() => activeJobs.delete(jobId));
+
+          void runner.catch((error) => {
+            safeFailJob(jobs, jobId, checkpoint.modality, error, logger);
+          });
+          return;
+        }
+      }
+
+      // Fallback recovery when the server restarted and JobStore lost the in-memory record
+      // (or when a prior restart-recovery refresh failed transiently), for providers that allow
+      // re-fetching a completed video task by taskId (BytePlus, Gemini Veo).
+      const recovery = existing?.recovery ?? body?.recovery;
+      if (!recovery || typeof recovery.modelId !== 'string' || !recovery.providerTask?.taskId) {
+        if (existing) {
+          return res.status(400).json(apiError('Job cannot be retried', 'Only failed post-generation steps can be retried without regenerating.', 'not_retryable'));
+        }
+        return res.status(404).json(apiError('Recovery unavailable', `Recovery state for job ${jobId} is no longer available on the server.`, 'not_found'));
+      }
+      const cfg = config();
+      const model = catalog().models.find((item) => item.id === recovery.modelId);
+      if (!model || model.modality !== 'video' || !hasConfiguredModel(cfg, model)) {
+        throw new RequestValidationError('Unsupported recovery model', `Model ${recovery.modelId} is not a configured video model.`);
+      }
+      if (recovery.providerTask.provider !== model.provider) {
+        throw new RequestValidationError('Invalid recovery metadata', 'Recovery provider does not match the model provider.');
+      }
+      const adapter = videoAdapter(model);
+      if (!adapter.refreshCompletedTask) {
+        return res.status(410).json(apiError('Recovery unavailable', 'This provider does not support recovering a completed task after a server restart.', 'recovery_expired'));
+      }
+
+      const keyPrefix = cfg.storage.byteplusTos.keyPrefix;
+      const uploadedVideo = validateRecoveredAsset(recovery.uploadedVideo, keyPrefix, 'video');
+      const uploadedThumbnail = validateRecoveredAsset(recovery.uploadedThumbnail, keyPrefix, 'image');
+      const taskId = recovery.providerTask.taskId.trim();
+      const generationId = sanitizeGenerationId(recovery.generationId) ?? `gen_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+      if (existing) {
+        jobs.patch(jobId, {
+          status: 'uploading',
+          progress: { label: 'Resuming video' },
+          error: undefined,
+          retryable: undefined,
+          failedStage: undefined,
+          cancelled: false
+        });
+      } else {
+        jobs.createWithId(jobId, {
+          status: 'uploading',
+          progress: { label: 'Resuming video' }
+        });
+      }
+      logger.info(`[job:${jobId}] restart-recovery model=${model.id} provider=${model.provider}`);
+      res.status(202).json({ ok: true, jobId, status: 'uploading' });
+
+      const controller = new AbortController();
+      activeJobs.set(jobId, { controller });
+      const runner = (async () => {
+        const refreshedTask = await runPostGenStage(
+          { jobs, jobId, stage: 'download_video', label: 'Fetching video result', logger, retryPolicy: postGenRetryPolicy, signal: controller.signal },
+          () => adapter.refreshCompletedTask!(taskId, model.id, controller.signal)
+        );
+        if (jobs.get(jobId)?.cancelled || controller.signal.aborted) return;
+        const checkpoint: VideoJobCheckpoint = {
+          modality: 'video',
+          modelId: model.id,
+          generationId,
+          keyPrefix,
+          videoKey: uploadedVideo?.key ?? createGenerationObjectKey(keyPrefix, jobId, generationId, 'video/mp4'),
+          thumbnailKey: uploadedThumbnail?.key,
+          completedTask: refreshedTask,
+          durationSeconds: refreshedTask.durationSeconds,
+          uploadedVideo,
+          uploadedThumbnail,
+          usage: refreshedTask.usage
+        };
+        jobs.patch(jobId, { checkpoint });
+        await finalizeVideoJob({
+          jobs,
+          jobId,
+          checkpoint,
+          storage: storage(),
+          videoAdapter: adapter,
+          logger,
+          retryPolicy: postGenRetryPolicy,
+          signal: controller.signal
+        });
+      })().finally(() => activeJobs.delete(jobId));
+
+      void runner.catch((error) => {
+        if (error instanceof PostGenerationStageError && !jobs.get(jobId)?.checkpoint) {
+          jobs.patch(jobId, {
+            status: 'failed',
+            progress: { label: stageFailureLabel(error.stage) },
+            error: publicPostGenFailureMessage(error.stage, error.causeError),
+            retryable: true,
+            failedStage: error.stage,
+            recovery: {
+              modelId: model.id,
+              generationId,
+              providerTask: { provider: model.provider, taskId, modelId: model.id, completedAt: recovery.providerTask?.completedAt },
+              uploadedVideo,
+              uploadedThumbnail
+            }
+          });
+          logger.error(`[job:${jobId}] failed stage=${error.stage} ${safeErrorMessage(error.causeError)}`);
+          return;
+        }
+        safeFailJob(jobs, jobId, 'video', error, logger);
+      });
+    } catch (error) {
+      respondKnownError(res, error);
+    }
+  });
+
   app.post('/api/generate/:jobId/cancel', async (req, res) => {
     const job = jobs.cancel(req.params.jobId);
-    const activeVideo = activeVideoJobs.get(job.id);
-    if (activeVideo) {
-      activeVideo.controller.abort();
-      if (activeVideo.taskId && activeVideo.cancelProvider) void activeVideo.cancelProvider(activeVideo.taskId)
-        .then(() => logger.info(`[job:${job.id}] provider-cancel task=${activeVideo.taskId}`))
+    const active = activeJobs.get(job.id);
+    if (active) {
+      active.controller.abort();
+      if (active.taskId && active.cancelProvider) void active.cancelProvider(active.taskId)
+        .then(() => logger.info(`[job:${job.id}] provider-cancel task=${active.taskId}`))
         .catch((error) => logger.warn(`[job:${job.id}] provider-cancel-failed ${safeErrorMessage(error)}`));
     }
     res.json({ ok: true, jobId: job.id, status: job.status });
@@ -228,7 +449,10 @@ export function createApp(deps: AppDependencies = {}) {
       if (body.contentType) assertContentTypeMatchesKey(body.key, body.contentType, cfg.storage.byteplusTos.keyPrefix);
       if (assetRole === 'thumbnail' && !isImageContentType(keyContentType)) throw new RequestValidationError('Invalid presign asset role', 'thumbnail assets must use an image content type.');
       if (assetRole === 'primary' && body.purpose === 'download' && !isImageContentType(keyContentType) && !isVideoContentType(keyContentType)) throw new RequestValidationError('Invalid media request', 'primary downloads must be image or video media.');
-      const result = await storage().presignGet({ key: body.key, purpose: body.purpose, filename: body.filename, contentType: body.contentType, ttlSeconds: body.ttlSeconds, assetRole });
+      const result = await withRetry(
+        () => storage().presignGet({ key: body.key!, purpose: body.purpose!, filename: body.filename, contentType: body.contentType, ttlSeconds: body.ttlSeconds, assetRole }),
+        { policy: mediaRetryPolicy, isRetryable: (error) => isRetryablePostGenError(error) }
+      );
       res.json({ ok: true, ...result });
     } catch (error) {
       respondKnownError(res, error);
@@ -246,7 +470,13 @@ export function createApp(deps: AppDependencies = {}) {
       const keyContentType = contentTypeForKey(body.key, cfg.storage.byteplusTos.keyPrefix);
       if (body.contentType) assertContentTypeMatchesKey(body.key, body.contentType, cfg.storage.byteplusTos.keyPrefix);
       if (!isImageContentType(keyContentType)) throw new RequestValidationError('Invalid thumbnail media', 'thumbnail requests must target image media.');
-      const thumbnail = await renderThumbnail({ storage: storage(), key: body.key, contentType: body.contentType ?? keyContentType });
+      const thumbnail = await renderThumbnail({
+        storage: storage(),
+        key: body.key,
+        contentType: body.contentType ?? keyContentType,
+        retryPolicy: mediaRetryPolicy,
+        logger
+      });
       res
         .status(200)
         .setHeader('Content-Type', 'image/webp')
@@ -279,8 +509,23 @@ export function createApp(deps: AppDependencies = {}) {
   return app;
 }
 
-async function renderThumbnail(input: { storage: ObjectStorageAdapter; key: string; contentType: string }): Promise<Buffer> {
-  const source = await input.storage.getObject({ key: input.key, contentType: input.contentType, maxBytes: THUMBNAIL_SOURCE_MAX_BYTES });
+async function renderThumbnail(input: {
+  storage: ObjectStorageAdapter;
+  key: string;
+  contentType: string;
+  retryPolicy: RetryPolicy;
+  logger: Pick<Console, 'warn'>;
+}): Promise<Buffer> {
+  const source = await withRetry(
+    () => input.storage.getObject({ key: input.key, contentType: input.contentType, maxBytes: THUMBNAIL_SOURCE_MAX_BYTES }),
+    {
+      policy: input.retryPolicy,
+      isRetryable: (error) => isRetryablePostGenError(error),
+      onRetry: ({ nextAttempt, maxAttempts, delayMs, error }) => {
+        input.logger.warn(`[thumbnail] getObject retry=${nextAttempt}/${maxAttempts} key=${input.key} delayMs=${delayMs} ${safeErrorMessage(error)}`);
+      }
+    }
+  );
   if (!isImageContentType(source.contentType)) throw new RequestValidationError('Invalid thumbnail media', 'thumbnail requests must target image media.');
   try {
     return await sharp(source.body, { failOn: 'none' })
@@ -302,28 +547,168 @@ async function runImageJob(input: {
   imageAdapter: ImageGenerationAdapter;
   keyPrefix: string;
   logger: Pick<Console, 'info' | 'warn' | 'error'>;
+  retryPolicy: RetryPolicy;
+  mediaRetryPolicy: RetryPolicy;
+  signal?: AbortSignal;
 }) {
   const { jobs, jobId, validated } = input;
-  if (jobs.get(jobId)?.cancelled) return;
+  if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
   input.logger.info(`[job:${jobId}] provider-start model=${validated.model.id} size=${String(validated.providerParams.size ?? 'default')}`);
   jobs.patch(jobId, { status: 'running', progress: { label: generationProgressLabel('image', 'generating') } });
   const references = [];
   for (const reference of validated.references) {
     input.logger.info(`[job:${jobId}] presign-reference key=${reference.media.key}`);
-    const signed = await input.storage.presignGet({ key: reference.media.key, purpose: 'preview', contentType: reference.media.contentType });
+    const signed = await withRetry(
+      () => input.storage.presignGet({ key: reference.media.key, purpose: 'preview', contentType: reference.media.contentType }),
+      { policy: input.mediaRetryPolicy, signal: input.signal, isRetryable: (error) => isRetryablePostGenError(error, input.signal) }
+    );
     references.push({ id: reference.id, url: signed.url });
   }
-  const image = await input.imageAdapter.generate({ model: validated.model, endpointId: input.endpointId, prompt: validated.request.prompt, params: validated.providerParams, references });
-  if (jobs.get(jobId)?.cancelled) return;
-  input.logger.info(`[job:${jobId}] provider-complete bytes=${image.bytes.length} contentType=${image.contentType}`);
-  jobs.patch(jobId, { status: 'uploading', progress: { label: generationProgressLabel('image', 'saving') } });
+
+  let checkpoint: ImageJobCheckpoint;
   const generationId = `gen_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  const key = createGenerationObjectKey(input.keyPrefix, jobId, generationId, image.contentType);
-  input.logger.info(`[job:${jobId}] storage-put key=${key}`);
-  const media = await input.storage.putObject({ key, body: image.bytes, contentType: image.contentType });
-  if (jobs.get(jobId)?.cancelled) return;
-  jobs.patch(jobId, { status: 'complete', progress: { label: 'Complete', percent: 100 }, result: { media: { ...media, kind: 'image', role: 'primary' }, usage: image.usage } });
-  input.logger.info(`[job:${jobId}] complete key=${media.key} size=${media.size}`);
+  if (input.imageAdapter.generateTask) {
+    const completedTask = await input.imageAdapter.generateTask({
+      model: validated.model,
+      endpointId: input.endpointId,
+      prompt: validated.request.prompt,
+      params: validated.providerParams,
+      references,
+      signal: input.signal
+    });
+    if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
+    checkpoint = {
+      modality: 'image',
+      modelId: validated.model.id,
+      generationId,
+      keyPrefix: input.keyPrefix,
+      completedTask,
+      imageBytes: completedTask.imageSource.kind === 'inline' ? completedTask.imageSource.bytes : undefined,
+      contentType: completedTask.imageSource.kind === 'inline' ? completedTask.imageSource.contentType : undefined,
+      imageKey: completedTask.imageSource.kind === 'inline'
+        ? createGenerationObjectKey(input.keyPrefix, jobId, generationId, completedTask.imageSource.contentType)
+        : undefined,
+      usage: completedTask.usage
+    };
+  } else {
+    const image = await input.imageAdapter.generate({
+      model: validated.model,
+      endpointId: input.endpointId,
+      prompt: validated.request.prompt,
+      params: validated.providerParams,
+      references,
+      signal: input.signal
+    });
+    if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
+    checkpoint = {
+      modality: 'image',
+      modelId: validated.model.id,
+      generationId,
+      keyPrefix: input.keyPrefix,
+      imageKey: createGenerationObjectKey(input.keyPrefix, jobId, generationId, image.contentType),
+      completedTask: { imageSource: { kind: 'inline', bytes: image.bytes, contentType: image.contentType }, usage: image.usage },
+      imageBytes: image.bytes,
+      contentType: image.contentType,
+      usage: image.usage
+    };
+  }
+
+  input.logger.info(`[job:${jobId}] provider-complete source=${checkpoint.completedTask.imageSource.kind}`);
+  jobs.patch(jobId, { status: 'uploading', progress: { label: generationProgressLabel('image', 'saving') }, checkpoint });
+  await finalizeImageJob({
+    jobs,
+    jobId,
+    checkpoint,
+    storage: input.storage,
+    imageAdapter: input.imageAdapter,
+    logger: input.logger,
+    retryPolicy: input.retryPolicy,
+    signal: input.signal
+  });
+}
+
+async function finalizeImageJob(input: {
+  jobs: JobStore;
+  jobId: string;
+  checkpoint: ImageJobCheckpoint;
+  storage: ObjectStorageAdapter;
+  imageAdapter: ImageGenerationAdapter;
+  logger: Pick<Console, 'info' | 'warn' | 'error'>;
+  retryPolicy: RetryPolicy;
+  signal?: AbortSignal;
+}) {
+  const { jobs, jobId, checkpoint, signal } = input;
+  const isCancelled = () => Boolean(jobs.get(jobId)?.cancelled || signal?.aborted);
+  const cleanupOnCancel = async () => {
+    await cleanupUploadedMedia(input.storage, input.logger, jobId, [checkpoint.uploadedImage?.key]);
+  };
+  if (isCancelled()) {
+    await cleanupOnCancel();
+    return;
+  }
+
+  try {
+    if (!checkpoint.uploadedImage && !checkpoint.imageBytes) {
+      const downloaded = await runPostGenStage(
+        { jobs, jobId, stage: 'download_image', label: 'Downloading image', logger: input.logger, retryPolicy: input.retryPolicy, signal },
+        () => {
+          if (input.imageAdapter.downloadImage) return input.imageAdapter.downloadImage(checkpoint.completedTask, signal);
+          if (checkpoint.completedTask.imageSource.kind === 'inline') {
+            return Promise.resolve({ bytes: checkpoint.completedTask.imageSource.bytes, contentType: checkpoint.completedTask.imageSource.contentType });
+          }
+          return Promise.reject(new Error('Image adapter does not support downloading image URLs.'));
+        }
+      );
+      if (isCancelled()) {
+        await cleanupOnCancel();
+        return;
+      }
+      checkpoint.imageBytes = downloaded.bytes;
+      checkpoint.contentType = downloaded.contentType;
+      checkpoint.imageKey = createGenerationObjectKey(checkpoint.keyPrefix, jobId, checkpoint.generationId, downloaded.contentType);
+    }
+
+    if (!checkpoint.uploadedImage) {
+      const contentType = checkpoint.contentType ?? 'image/jpeg';
+      const key = checkpoint.imageKey ?? createGenerationObjectKey(checkpoint.keyPrefix, jobId, checkpoint.generationId, contentType);
+      checkpoint.imageKey = key;
+      input.logger.info(`[job:${jobId}] storage-put key=${key}`);
+      const media = await runPostGenStage(
+        { jobs, jobId, stage: 'upload_image', label: 'Saving image', logger: input.logger, retryPolicy: input.retryPolicy, signal },
+        () => input.storage.putObject({ key, body: checkpoint.imageBytes!, contentType, signal })
+      );
+      checkpoint.uploadedImage = media;
+      checkpoint.imageBytes = undefined;
+      if (isCancelled()) {
+        await cleanupOnCancel();
+        return;
+      }
+    }
+
+    if (isCancelled()) {
+      await cleanupOnCancel();
+      return;
+    }
+
+    const primary = checkpoint.uploadedImage!;
+    jobs.patch(jobId, {
+      status: 'complete',
+      progress: { label: 'Complete', percent: 100 },
+      error: undefined,
+      retryable: undefined,
+      failedStage: undefined,
+      recovery: undefined,
+      checkpoint: undefined,
+      result: { media: { ...primary, kind: 'image', role: 'primary' }, usage: checkpoint.usage }
+    });
+    input.logger.info(`[job:${jobId}] complete key=${primary.key} size=${primary.size}`);
+  } catch (error) {
+    if (isCancelled()) {
+      await cleanupOnCancel();
+      return;
+    }
+    throw error;
+  }
 }
 
 async function runVideoJob(input: {
@@ -335,18 +720,23 @@ async function runVideoJob(input: {
   videoAdapter: VideoGenerationAdapter;
   keyPrefix: string;
   logger: Pick<Console, 'info' | 'warn' | 'error'>;
+  retryPolicy: RetryPolicy;
+  mediaRetryPolicy: RetryPolicy;
   signal?: AbortSignal;
   onTaskCreated?: (taskId: string) => void;
 }) {
   const { jobs, jobId, validated } = input;
-  if (jobs.get(jobId)?.cancelled) return;
+  if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
   input.logger.info(`[job:${jobId}] video-provider-start model=${validated.model.id}`);
   jobs.patch(jobId, { status: 'running', progress: { label: 'Creating task' } });
   const references: VideoReferenceInput[] = [];
   for (const reference of validated.references) {
     const asset = referenceAssetForProvider(reference);
     input.logger.info(`[job:${jobId}] presign-video-reference key=${asset.key} intent=${reference.intent ?? 'image_reference'}`);
-    const signed = await input.storage.presignGet({ key: asset.key, purpose: 'preview', contentType: asset.contentType, assetRole: asset.role === 'thumbnail' ? 'thumbnail' : 'primary' });
+    const signed = await withRetry(
+      () => input.storage.presignGet({ key: asset.key, purpose: 'preview', contentType: asset.contentType, assetRole: asset.role === 'thumbnail' ? 'thumbnail' : 'primary' }),
+      { policy: input.mediaRetryPolicy, signal: input.signal, isRetryable: (error) => isRetryablePostGenError(error, input.signal) }
+    );
     references.push({
       generationId: reference.id,
       intent: reference.intent ?? 'image_reference',
@@ -356,60 +746,333 @@ async function runVideoJob(input: {
       providerTask: reference.providerTask
     });
   }
-  const video = await input.videoAdapter.generate({
-    model: validated.model,
-    endpointId: input.endpointId,
-    prompt: validated.request.prompt,
-    params: validated.providerParams,
-    references,
-    signal: input.signal,
-    onTaskCreated: (taskId) => {
-      input.onTaskCreated?.(taskId);
-      if (!jobs.get(jobId)?.cancelled) jobs.patch(jobId, { status: 'running', progress: { label: generationProgressLabel('video', 'generating') } });
-    }
-  });
-  if (jobs.get(jobId)?.cancelled) return;
-  input.logger.info(`[job:${jobId}] video-provider-complete bytes=${video.video.bytes.length} thumbnailBytes=${video.thumbnail.bytes.length}`);
-  jobs.patch(jobId, { status: 'uploading', progress: { label: generationProgressLabel('video', 'saving') } });
+
   const generationId = `gen_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  const videoKey = createGenerationObjectKey(input.keyPrefix, jobId, generationId, video.video.contentType);
-  const thumbnailKey = createGenerationObjectKey(input.keyPrefix, jobId, `${generationId}_thumb`, video.thumbnail.contentType);
-  let uploadedVideoKey: string | undefined;
-  let uploadedThumbnailKey: string | undefined;
+  let checkpoint: VideoJobCheckpoint;
+
+  if (input.videoAdapter.generateTask) {
+    const completedTask = await input.videoAdapter.generateTask({
+      model: validated.model,
+      endpointId: input.endpointId,
+      prompt: validated.request.prompt,
+      params: validated.providerParams,
+      references,
+      signal: input.signal,
+      onTaskCreated: (taskId) => {
+        input.onTaskCreated?.(taskId);
+        if (!jobs.get(jobId)?.cancelled) jobs.patch(jobId, { status: 'running', progress: { label: generationProgressLabel('video', 'generating') } });
+      }
+    });
+    if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
+    checkpoint = {
+      modality: 'video',
+      modelId: validated.model.id,
+      generationId,
+      keyPrefix: input.keyPrefix,
+      videoKey: createGenerationObjectKey(input.keyPrefix, jobId, generationId, 'video/mp4'),
+      completedTask,
+      videoBytes: completedTask.videoSource.kind === 'inline' ? completedTask.videoSource.bytes : undefined,
+      videoContentType: completedTask.videoSource.kind === 'inline' ? completedTask.videoSource.contentType : undefined,
+      durationSeconds: completedTask.durationSeconds,
+      usage: completedTask.usage
+    };
+  } else {
+    const video = await input.videoAdapter.generate({
+      model: validated.model,
+      endpointId: input.endpointId,
+      prompt: validated.request.prompt,
+      params: validated.providerParams,
+      references,
+      signal: input.signal,
+      onTaskCreated: (taskId) => {
+        input.onTaskCreated?.(taskId);
+        if (!jobs.get(jobId)?.cancelled) jobs.patch(jobId, { status: 'running', progress: { label: generationProgressLabel('video', 'generating') } });
+      }
+    });
+    if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
+    const completedTask: CompletedVideoTask = {
+      providerTask: video.providerTask,
+      videoSource: { kind: 'inline', bytes: video.video.bytes, contentType: video.video.contentType },
+      thumbnailSource: { kind: 'extract_from_video' },
+      durationSeconds: video.video.durationSeconds,
+      usage: video.usage
+    };
+    checkpoint = {
+      modality: 'video',
+      modelId: validated.model.id,
+      generationId,
+      keyPrefix: input.keyPrefix,
+      videoKey: createGenerationObjectKey(input.keyPrefix, jobId, generationId, video.video.contentType),
+      thumbnailKey: createGenerationObjectKey(input.keyPrefix, jobId, `${generationId}_thumb`, video.thumbnail.contentType),
+      completedTask,
+      videoBytes: video.video.bytes,
+      videoContentType: video.video.contentType,
+      durationSeconds: video.video.durationSeconds,
+      thumbnailBytes: video.thumbnail.bytes,
+      thumbnailContentType: video.thumbnail.contentType,
+      thumbnailWidth: video.thumbnail.width,
+      thumbnailHeight: video.thumbnail.height,
+      usage: video.usage
+    };
+  }
+
+  input.logger.info(`[job:${jobId}] video-provider-complete task=${checkpoint.completedTask.providerTask.taskId}`);
+  jobs.patch(jobId, { status: 'uploading', progress: { label: generationProgressLabel('video', 'saving') }, checkpoint });
+
+  await finalizeVideoJob({
+    jobs,
+    jobId,
+    checkpoint,
+    storage: input.storage,
+    videoAdapter: input.videoAdapter,
+    logger: input.logger,
+    retryPolicy: input.retryPolicy,
+    signal: input.signal
+  });
+}
+
+async function finalizeVideoJob(input: {
+  jobs: JobStore;
+  jobId: string;
+  checkpoint: VideoJobCheckpoint;
+  storage: ObjectStorageAdapter;
+  videoAdapter: VideoGenerationAdapter;
+  logger: Pick<Console, 'info' | 'warn' | 'error'>;
+  retryPolicy: RetryPolicy;
+  signal?: AbortSignal;
+}) {
+  const { jobs, jobId, checkpoint, signal } = input;
+  const isCancelled = () => Boolean(jobs.get(jobId)?.cancelled || signal?.aborted);
+  const cleanupOnCancel = async () => {
+    await cleanupUploadedMedia(input.storage, input.logger, jobId, [checkpoint.uploadedThumbnail?.key, checkpoint.uploadedVideo?.key]);
+  };
+
+  if (isCancelled()) {
+    await cleanupOnCancel();
+    return;
+  }
+
   try {
-    input.logger.info(`[job:${jobId}] storage-put-video key=${videoKey}`);
-    const primary = await input.storage.putObject({ key: videoKey, body: video.video.bytes, contentType: video.video.contentType });
-    uploadedVideoKey = primary.key;
-    if (jobs.get(jobId)?.cancelled) {
-      await cleanupUploadedMedia(input.storage, input.logger, jobId, [uploadedVideoKey]);
-      return;
+    const extractsThumbnailFromVideo = checkpoint.completedTask.thumbnailSource.kind === 'extract_from_video';
+    const needsThumbnail = !checkpoint.uploadedThumbnail && !checkpoint.thumbnailBytes;
+    const needsVideoBytes = (!checkpoint.uploadedVideo || (extractsThumbnailFromVideo && needsThumbnail)) && !checkpoint.videoBytes;
+
+    // Step 1: Download video bytes if needed.
+    if (needsVideoBytes) {
+      let refreshedThisRun = false;
+      const downloaded = await runPostGenStage(
+        { jobs, jobId, stage: 'download_video', label: 'Downloading video', logger: input.logger, retryPolicy: input.retryPolicy, signal },
+        async () => {
+          try {
+            return await downloadCheckpointVideo(input.videoAdapter, checkpoint, signal);
+          } catch (error) {
+            if (isUrlExpiryHttpStatus(error) && !refreshedThisRun && input.videoAdapter.refreshCompletedTask) {
+              refreshedThisRun = true;
+              input.logger.warn(`[job:${jobId}] stage=download_video refreshing expired provider URL`);
+              checkpoint.completedTask = await input.videoAdapter.refreshCompletedTask(
+                checkpoint.completedTask.providerTask.taskId,
+                checkpoint.modelId,
+                signal
+              );
+              return await downloadCheckpointVideo(input.videoAdapter, checkpoint, signal);
+            }
+            throw error;
+          }
+        }
+      );
+      if (isCancelled()) {
+        await cleanupOnCancel();
+        return;
+      }
+      checkpoint.videoBytes = downloaded.bytes;
+      checkpoint.videoContentType = downloaded.contentType;
+      if (downloaded.durationSeconds !== undefined) checkpoint.durationSeconds = downloaded.durationSeconds;
     }
-    input.logger.info(`[job:${jobId}] storage-put-thumbnail key=${thumbnailKey}`);
-    const thumbnail = await input.storage.putObject({ key: thumbnailKey, body: video.thumbnail.bytes, contentType: video.thumbnail.contentType });
-    uploadedThumbnailKey = thumbnail.key;
-    if (jobs.get(jobId)?.cancelled) {
-      await cleanupUploadedMedia(input.storage, input.logger, jobId, [uploadedThumbnailKey, uploadedVideoKey]);
-      return;
+
+    // Step 2 (Gemini): Extract thumbnail while videoBytes are still in memory, before freeing them after upload.
+    if (extractsThumbnailFromVideo && !checkpoint.uploadedThumbnail && !checkpoint.thumbnailBytes) {
+      const thumbnail = await runPostGenStage(
+        { jobs, jobId, stage: 'extract_thumbnail', label: 'Extracting thumbnail', logger: input.logger, retryPolicy: input.retryPolicy, signal },
+        () => prepareCheckpointThumbnail(input.videoAdapter, checkpoint, signal)
+      );
+      if (isCancelled()) {
+        await cleanupOnCancel();
+        return;
+      }
+      checkpoint.thumbnailBytes = thumbnail.bytes;
+      checkpoint.thumbnailContentType = thumbnail.contentType;
+      checkpoint.thumbnailWidth = thumbnail.width;
+      checkpoint.thumbnailHeight = thumbnail.height;
+      checkpoint.thumbnailKey = createGenerationObjectKey(checkpoint.keyPrefix, jobId, `${checkpoint.generationId}_thumb`, thumbnail.contentType);
     }
+
+    // Step 3: Upload video MP4 to storage (and release videoBytes immediately once uploaded).
+    if (!checkpoint.uploadedVideo) {
+      input.logger.info(`[job:${jobId}] storage-put-video key=${checkpoint.videoKey}`);
+      const primary = await runPostGenStage(
+        { jobs, jobId, stage: 'upload_video', label: 'Saving video', logger: input.logger, retryPolicy: input.retryPolicy, signal },
+        () => input.storage.putObject({ key: checkpoint.videoKey, body: checkpoint.videoBytes!, contentType: checkpoint.videoContentType ?? 'video/mp4', signal })
+      );
+      checkpoint.uploadedVideo = primary;
+      checkpoint.videoBytes = undefined;
+      if (isCancelled()) {
+        await cleanupOnCancel();
+        return;
+      }
+    } else {
+      checkpoint.videoBytes = undefined;
+    }
+
+    // Step 4 (BytePlus): Download thumbnail from provider URL if not yet downloaded/uploaded.
+    if (!extractsThumbnailFromVideo && !checkpoint.uploadedThumbnail && !checkpoint.thumbnailBytes) {
+      let refreshedThisRun = false;
+      const thumbnail = await runPostGenStage(
+        { jobs, jobId, stage: 'download_thumbnail', label: 'Downloading thumbnail', logger: input.logger, retryPolicy: input.retryPolicy, signal },
+        async () => {
+          try {
+            return await prepareCheckpointThumbnail(input.videoAdapter, checkpoint, signal);
+          } catch (error) {
+            if (isUrlExpiryHttpStatus(error) && !refreshedThisRun && input.videoAdapter.refreshCompletedTask) {
+              refreshedThisRun = true;
+              input.logger.warn(`[job:${jobId}] stage=download_thumbnail refreshing expired provider URL`);
+              checkpoint.completedTask = await input.videoAdapter.refreshCompletedTask(
+                checkpoint.completedTask.providerTask.taskId,
+                checkpoint.modelId,
+                signal
+              );
+              return await prepareCheckpointThumbnail(input.videoAdapter, checkpoint, signal);
+            }
+            throw error;
+          }
+        }
+      );
+      if (isCancelled()) {
+        await cleanupOnCancel();
+        return;
+      }
+      checkpoint.thumbnailBytes = thumbnail.bytes;
+      checkpoint.thumbnailContentType = thumbnail.contentType;
+      checkpoint.thumbnailWidth = thumbnail.width;
+      checkpoint.thumbnailHeight = thumbnail.height;
+      checkpoint.thumbnailKey = createGenerationObjectKey(checkpoint.keyPrefix, jobId, `${checkpoint.generationId}_thumb`, thumbnail.contentType);
+    }
+
+    // Step 5: Upload thumbnail to storage (preserving uploadedVideo on failure!).
+    if (!checkpoint.uploadedThumbnail) {
+      const thumbContentType = checkpoint.thumbnailContentType ?? 'image/jpeg';
+      const thumbnailKey = checkpoint.thumbnailKey ?? createGenerationObjectKey(checkpoint.keyPrefix, jobId, `${checkpoint.generationId}_thumb`, thumbContentType);
+      checkpoint.thumbnailKey = thumbnailKey;
+      input.logger.info(`[job:${jobId}] storage-put-thumbnail key=${thumbnailKey}`);
+      const thumbnail = await runPostGenStage(
+        { jobs, jobId, stage: 'upload_thumbnail', label: 'Saving thumbnail', logger: input.logger, retryPolicy: input.retryPolicy, signal },
+        () => input.storage.putObject({ key: thumbnailKey, body: checkpoint.thumbnailBytes!, contentType: thumbContentType, signal })
+      );
+      checkpoint.uploadedThumbnail = thumbnail;
+      checkpoint.thumbnailBytes = undefined;
+      if (isCancelled()) {
+        await cleanupOnCancel();
+        return;
+      }
+    } else {
+      checkpoint.thumbnailBytes = undefined;
+    }
+
+    const primary = checkpoint.uploadedVideo!;
+    const thumbnail = checkpoint.uploadedThumbnail!;
     jobs.patch(jobId, {
       status: 'complete',
       progress: { label: 'Complete', percent: 100 },
+      error: undefined,
+      retryable: undefined,
+      failedStage: undefined,
+      recovery: undefined,
+      checkpoint: undefined,
       result: {
         media: {
           ...primary,
           kind: 'video',
           role: 'primary',
-          durationSeconds: video.video.durationSeconds,
-          thumbnail: { ...thumbnail, kind: 'image', role: 'thumbnail' },
-          providerTask: video.providerTask
+          durationSeconds: checkpoint.durationSeconds,
+          thumbnail: {
+            ...thumbnail,
+            kind: 'image',
+            role: 'thumbnail',
+            width: checkpoint.thumbnailWidth,
+            height: checkpoint.thumbnailHeight
+          },
+          providerTask: checkpoint.completedTask.providerTask
         },
-        usage: video.usage
+        usage: checkpoint.usage
       }
     });
     input.logger.info(`[job:${jobId}] complete videoKey=${primary.key} thumbnailKey=${thumbnail.key} size=${primary.size}`);
   } catch (error) {
-    await cleanupUploadedMedia(input.storage, input.logger, jobId, [uploadedThumbnailKey, uploadedVideoKey]);
+    if (isCancelled()) {
+      await cleanupOnCancel();
+      return;
+    }
     throw error;
+  }
+}
+
+async function downloadCheckpointVideo(
+  adapter: VideoGenerationAdapter,
+  checkpoint: VideoJobCheckpoint,
+  signal?: AbortSignal
+): Promise<{ bytes: Buffer; contentType: 'video/mp4'; durationSeconds?: number }> {
+  if (adapter.downloadVideo) return adapter.downloadVideo(checkpoint.completedTask, signal);
+  if (checkpoint.completedTask.videoSource.kind === 'inline') {
+    return {
+      bytes: checkpoint.completedTask.videoSource.bytes,
+      contentType: 'video/mp4',
+      durationSeconds: checkpoint.durationSeconds
+    };
+  }
+  throw new Error('Video adapter does not support downloading video URLs.');
+}
+
+async function prepareCheckpointThumbnail(
+  adapter: VideoGenerationAdapter,
+  checkpoint: VideoJobCheckpoint,
+  signal?: AbortSignal
+): Promise<{ bytes: Buffer; contentType: 'image/jpeg' | 'image/png' | 'image/webp'; width?: number; height?: number }> {
+  if (adapter.prepareThumbnail) return adapter.prepareThumbnail(checkpoint.completedTask, checkpoint.videoBytes, signal);
+  throw new Error('Video adapter does not support preparing thumbnails separately.');
+}
+
+async function runPostGenStage<T>(
+  ctx: {
+    jobs: JobStore;
+    jobId: string;
+    stage: PostGenerationStage;
+    label: string;
+    logger: Pick<Console, 'warn'>;
+    retryPolicy: RetryPolicy;
+    signal?: AbortSignal;
+  },
+  operation: () => Promise<T>
+): Promise<T> {
+  if (!ctx.jobs.get(ctx.jobId)?.cancelled && !ctx.signal?.aborted) {
+    ctx.jobs.patch(ctx.jobId, { status: 'uploading', progress: { label: ctx.label } });
+  }
+  try {
+    return await withRetry(() => operation(), {
+      policy: ctx.retryPolicy,
+      signal: ctx.signal,
+      isRetryable: (error) => isRetryablePostGenError(error, ctx.signal),
+      onRetry: ({ nextAttempt, maxAttempts, delayMs, error }) => {
+        ctx.logger.warn(`[job:${ctx.jobId}] stage=${ctx.stage} retry=${nextAttempt}/${maxAttempts} delayMs=${delayMs} ${safeErrorMessage(error)}`);
+        if (!ctx.jobs.get(ctx.jobId)?.cancelled && !ctx.signal?.aborted) {
+          ctx.jobs.patch(ctx.jobId, {
+            status: 'uploading',
+            progress: { label: `${ctx.label} (retry ${nextAttempt}/${maxAttempts})` }
+          });
+        }
+      }
+    });
+  } catch (error) {
+    if (ctx.jobs.get(ctx.jobId)?.cancelled || ctx.signal?.aborted) throw error;
+    throw new PostGenerationStageError(ctx.stage, error);
   }
 }
 
@@ -433,9 +1096,115 @@ function referenceAssetForProvider(reference: ReturnType<typeof validateGenerate
 function safeFailJob(jobs: JobStore, jobId: string, modality: GenerationModality, error: unknown, logger: Pick<Console, 'info' | 'warn' | 'error'> = console) {
   const existing = jobs.get(jobId);
   if (!existing || existing.cancelled || existing.status === 'cancelled') return;
+  if (error instanceof PostGenerationStageError && existing.checkpoint) {
+    logger.error(`[job:${jobId}] failed stage=${error.stage} ${safeErrorMessage(error.causeError)}`);
+    jobs.patch(jobId, {
+      status: 'failed',
+      progress: { label: stageFailureLabel(error.stage) },
+      error: publicPostGenFailureMessage(error.stage, error.causeError),
+      retryable: true,
+      failedStage: error.stage,
+      recovery: buildRecoveryHint(existing.checkpoint)
+    });
+    return;
+  }
   logger.error(`[job:${jobId}] failed ${safeErrorMessage(error)}`);
   const label = generationProgressLabel(modality, 'failed');
-  jobs.patch(jobId, { status: 'failed', progress: { label }, error: publicFailureError(modality, error, label) });
+  jobs.patch(jobId, {
+    status: 'failed',
+    progress: { label },
+    error: publicFailureError(modality, error, label),
+    retryable: false,
+    failedStage: undefined,
+    recovery: undefined,
+    checkpoint: undefined
+  });
+}
+
+function buildRecoveryHint(checkpoint: VideoJobCheckpoint | ImageJobCheckpoint): JobRecoveryHint {
+  if (checkpoint.modality === 'video') {
+    return {
+      modelId: checkpoint.modelId,
+      generationId: checkpoint.generationId,
+      providerTask: checkpoint.completedTask.providerTask,
+      uploadedVideo: checkpoint.uploadedVideo,
+      uploadedThumbnail: checkpoint.uploadedThumbnail
+    };
+  }
+  return {
+    modelId: checkpoint.modelId,
+    generationId: checkpoint.generationId
+  };
+}
+
+function validateRecoveredAsset(asset: StoredMediaAsset | undefined, keyPrefix: string, expectedKind: 'video' | 'image'): StoredMediaAsset | undefined {
+  if (!asset) return undefined;
+  if (typeof asset.key !== 'string' || typeof asset.contentType !== 'string') {
+    throw new RequestValidationError('Invalid recovery media', 'Recovered media asset must include key and contentType.');
+  }
+  validateObjectKey(asset.key, keyPrefix);
+  assertContentTypeMatchesKey(asset.key, asset.contentType, keyPrefix);
+  if (expectedKind === 'video' && !isVideoContentType(asset.contentType)) {
+    throw new RequestValidationError('Invalid recovery media', 'Recovered video asset must be video/mp4.');
+  }
+  if (expectedKind === 'image' && !isImageContentType(asset.contentType)) {
+    throw new RequestValidationError('Invalid recovery media', 'Recovered thumbnail asset must be an image.');
+  }
+  return asset;
+}
+
+function sanitizeGenerationId(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  return /^[A-Za-z0-9_-]{4,64}$/.test(value) ? value : undefined;
+}
+
+function stageInProgressLabel(stage: PostGenerationStage | undefined, modality: GenerationModality): string {
+  switch (stage) {
+    case 'download_video': return 'Downloading video';
+    case 'download_thumbnail': return 'Downloading thumbnail';
+    case 'extract_thumbnail': return 'Extracting thumbnail';
+    case 'upload_video': return 'Saving video';
+    case 'upload_thumbnail': return 'Saving thumbnail';
+    case 'download_image': return 'Downloading image';
+    case 'upload_image': return 'Saving image';
+    default: return generationProgressLabel(modality, 'saving');
+  }
+}
+
+function stageFailureLabel(stage: PostGenerationStage): string {
+  switch (stage) {
+    case 'download_video': return 'Failed to download video';
+    case 'download_thumbnail': return 'Failed to download thumbnail';
+    case 'extract_thumbnail': return 'Failed to extract thumbnail';
+    case 'upload_video': return 'Failed to save video';
+    case 'upload_thumbnail': return 'Failed to save thumbnail';
+    case 'download_image': return 'Failed to download image';
+    case 'upload_image': return 'Failed to save image';
+  }
+}
+
+function publicPostGenFailureMessage(stage: PostGenerationStage, error: unknown): string {
+  const action = stageActionPhrase(stage);
+  const suffix = 'Generation completed; you can retry the remaining step without regenerating.';
+  if (error instanceof HttpStatusError) {
+    return `${action} failed (HTTP ${error.status}). ${suffix}`;
+  }
+  if (error instanceof Error && /timed?\s*out/i.test(error.message)) {
+    return `${action} timed out. ${suffix}`;
+  }
+  return `${action} failed after retries. ${suffix}`;
+}
+
+function stageActionPhrase(stage: PostGenerationStage): string {
+  switch (stage) {
+    case 'download_video': return 'Downloading the generated video';
+    case 'download_thumbnail': return 'Downloading the video thumbnail';
+    case 'extract_thumbnail': return 'Extracting the video thumbnail';
+    case 'upload_video': return 'Saving the generated video to storage';
+    case 'upload_thumbnail': return 'Saving the video thumbnail to storage';
+    case 'download_image': return 'Downloading the generated image';
+    case 'upload_image': return 'Saving the generated image to storage';
+  }
 }
 
 function generationProgressLabel(modality: GenerationModality, phase: 'generating' | 'saving' | 'failed'): string {

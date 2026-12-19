@@ -105,6 +105,14 @@ export interface GenerationControls {
 }
 
 export type GenerationStatus = 'local' | 'queued' | 'running' | 'uploading' | 'complete' | 'cancelled' | 'failed';
+export type PostGenerationStage =
+  | 'download_video'
+  | 'download_thumbnail'
+  | 'extract_thumbnail'
+  | 'upload_video'
+  | 'upload_thumbnail'
+  | 'download_image'
+  | 'upload_image';
 
 export type GenerationMediaKind = 'image' | 'video' | 'audio';
 export type GenerationMediaRole = 'primary' | 'thumbnail';
@@ -165,6 +173,14 @@ export interface GenerationProgress {
   percent?: number;
 }
 
+export interface JobRecoveryHint {
+  modelId: string;
+  generationId?: string;
+  providerTask?: GenerationProviderTask;
+  uploadedVideo?: StoredMediaAsset;
+  uploadedThumbnail?: StoredMediaAsset;
+}
+
 export interface Generation {
   id: string;
   type: OutputMode;
@@ -185,6 +201,9 @@ export interface Generation {
   status?: GenerationStatus;
   progress?: GenerationProgress;
   error?: string;
+  retryable?: boolean;
+  failedStage?: PostGenerationStage;
+  recovery?: JobRecoveryHint;
   media?: GenerationMedia;
   createdAt: string;
 }

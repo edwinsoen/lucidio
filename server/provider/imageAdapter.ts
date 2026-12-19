@@ -8,12 +8,21 @@ export interface ImageGenerationInput {
   prompt: string;
   params: Record<string, CatalogValue>;
   references: ImageReferenceInput[];
+  signal?: AbortSignal;
 }
 export interface ImageGenerationResult {
   bytes: Buffer;
   contentType: string;
   usage?: GenerationUsage;
 }
+export interface CompletedImageTask {
+  imageSource:
+    | { kind: 'inline'; bytes: Buffer; contentType: string }
+    | { kind: 'url'; url: string };
+  usage?: GenerationUsage;
+}
 export interface ImageGenerationAdapter {
   generate(input: ImageGenerationInput): Promise<ImageGenerationResult>;
+  generateTask?(input: ImageGenerationInput): Promise<CompletedImageTask>;
+  downloadImage?(task: CompletedImageTask, signal?: AbortSignal): Promise<{ bytes: Buffer; contentType: string }>;
 }

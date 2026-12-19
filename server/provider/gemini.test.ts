@@ -135,6 +135,52 @@ describe('GeminiVeoAdapter (predictLongRunning)', () => {
     const result = await adapter.generate({ model: model('veo-3.1-fast-generate-preview'), endpointId: 'veo-3.1-fast-generate-preview', prompt: 'x', params: {}, references: [] });
     assert.deepEqual(result.video.bytes, mp4);
   });
+
+  it('retries transient polling, video download, and thumbnail extraction errors without re-creating the operation', async () => {
+    const mp4 = Buffer.from('veo-retried-mp4');
+    let creates = 0;
+    let polls = 0;
+    let downloads = 0;
+    let thumbAttempts = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.endsWith(':predictLongRunning') && method === 'POST') {
+        creates += 1;
+        return jsonResponse({ name: 'operations/veo-retry' });
+      }
+      if (url.endsWith('/v1beta/operations/veo-retry') && method === 'GET') {
+        polls += 1;
+        if (polls === 1) return jsonResponse({ error: { message: 'temporary overload' } }, 503);
+        return jsonResponse({ name: 'operations/veo-retry', done: true, response: { generatedSamples: [{ video: { uri: 'https://gen.example/veo-retry.mp4', durationSeconds: 6 } }] } });
+      }
+      if (url === 'https://gen.example/veo-retry.mp4') {
+        downloads += 1;
+        if (downloads < 3) return new Response('gateway error', { status: 502 });
+        return new Response(mp4, { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': String(mp4.length) } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const flakyThumb = async (): Promise<VideoThumbnail> => {
+      thumbAttempts += 1;
+      if (thumbAttempts === 1) throw new Error('Video thumbnail extraction timed out.');
+      return stubThumbnail();
+    };
+    const fastPolicy = { maxAttempts: 4, baseDelayMs: 1, maxDelayMs: 5, jitter: 0 };
+    const adapter = new GeminiVeoAdapter(geminiConfig, fetchImpl, {
+      pollIntervalMs: 1,
+      pollTimeoutMs: 500,
+      extractThumbnail: flakyThumb,
+      retryPolicy: fastPolicy,
+      pollRetryPolicy: fastPolicy
+    });
+    const result = await adapter.generate({ model: model('veo-3.1-generate-preview'), endpointId: 'veo-3.1-generate-preview', prompt: 'ocean waves', params: {}, references: [] });
+    assert.equal(creates, 1);
+    assert.equal(polls, 2);
+    assert.equal(downloads, 3);
+    assert.equal(thumbAttempts, 2);
+    assert.deepEqual(result.video.bytes, mp4);
+  });
 });
 
 describe('GeminiOmniFlashAdapter (Interactions API)', () => {
@@ -186,5 +232,45 @@ describe('GeminiOmniFlashAdapter (Interactions API)', () => {
     assert.deepEqual(result.video.bytes, mp4);
     assert.equal(result.providerTask.taskId, 'omni-2');
     assert.ok(fileChecks >= 2, 'should poll the Files entry until ACTIVE');
+  });
+
+  it('retries transient file status and download errors without re-running the interaction', async () => {
+    const mp4 = Buffer.from('omni-retried');
+    const fileUri = 'https://gen.example.test/v1beta/files/retry123:download?alt=media';
+    let interactions = 0;
+    let fileChecks = 0;
+    let downloads = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.endsWith('/v1beta/interactions') && method === 'POST') {
+        interactions += 1;
+        return jsonResponse({ id: 'omni-retry', status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'video', mime_type: 'video/mp4', uri: fileUri }] }] });
+      }
+      if (url.endsWith('/v1beta/files/retry123') && method === 'GET') {
+        fileChecks += 1;
+        if (fileChecks === 1) return jsonResponse({ error: { message: 'backend unavailable' } }, 503);
+        return jsonResponse({ name: 'files/retry123', state: 'ACTIVE' });
+      }
+      if (url === fileUri) {
+        downloads += 1;
+        if (downloads < 3) return new Response('temporary error', { status: 503 });
+        return new Response(mp4, { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': String(mp4.length) } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const fastPolicy = { maxAttempts: 4, baseDelayMs: 1, maxDelayMs: 5, jitter: 0 };
+    const adapter = new GeminiOmniFlashAdapter(geminiConfig, fetchImpl, {
+      filePollIntervalMs: 1,
+      filePollTimeoutMs: 500,
+      extractThumbnail: stubThumbnail,
+      retryPolicy: fastPolicy,
+      pollRetryPolicy: fastPolicy
+    });
+    const result = await adapter.generate({ model: model('gemini-omni-flash-preview'), endpointId: 'gemini-omni-flash-preview', prompt: 'waves', params: { ratio: '9:16' }, references: [] });
+    assert.equal(interactions, 1);
+    assert.equal(fileChecks, 2);
+    assert.equal(downloads, 3);
+    assert.deepEqual(result.video.bytes, mp4);
   });
 });

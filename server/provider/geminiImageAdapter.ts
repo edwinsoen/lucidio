@@ -1,5 +1,6 @@
 import type { GeminiConfig } from '../providerConfig.js';
 import type { CatalogValue } from '../modelCatalog.js';
+import { DEFAULT_POLL_RETRY_POLICY, isTransientError, withRetry } from '../retry.js';
 import { normalizeProviderUsage } from './usage.js';
 import type { ImageGenerationAdapter, ImageGenerationInput, ImageGenerationResult } from './imageAdapter.js';
 import { asRecord, fetchInlineData, geminiAuthHeaders, geminiFetch, parseJson, safeNetworkError, safeProviderError, stringField } from './geminiShared.js';
@@ -18,7 +19,10 @@ export class GeminiImageAdapter implements ImageGenerationAdapter {
   async generate(input: ImageGenerationInput): Promise<ImageGenerationResult> {
     const inputParts: Array<Record<string, unknown>> = [{ type: 'text', text: input.prompt }];
     for (const reference of input.references) {
-      const { mimeType, data } = await fetchInlineData(this.fetchImpl, reference.url);
+      const { mimeType, data } = await withRetry(
+        () => fetchInlineData(this.fetchImpl, reference.url, undefined, input.signal),
+        { policy: DEFAULT_POLL_RETRY_POLICY, signal: input.signal, isRetryable: (error) => isTransientError(error, input.signal) }
+      );
       inputParts.push({ type: 'image', mime_type: mimeType, data });
     }
 

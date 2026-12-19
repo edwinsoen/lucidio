@@ -23,7 +23,7 @@ export function useStudio() {
   const refs = useMemo(() => selectedReferenceGenerations(state, genIndex), [state, genIndex]);
   const preview = useMemo(() => previewNavigation(ui.previewGenId, genIndex), [ui.previewGenId, genIndex]);
   const { mediaUrls, ensureMediaUrl, download } = useMediaUrls(dispatchUi);
-  const { generate, toggleReference } = useGenerationJobs({ state, modelCatalog, genIndex, hydrated: ui.hydrated, dispatchStudio, dispatchUi });
+  const { generate, retryGeneration, toggleReference } = useGenerationJobs({ state, modelCatalog, genIndex, hydrated: ui.hydrated, dispatchStudio, dispatchUi });
 
   const dispatchUserStudio = useCallback((action: StudioAction) => {
     dispatchUi({ type: 'api-status', apiStatus: '' });
@@ -136,6 +136,10 @@ export function useStudio() {
     void download(generation);
   }, [download]);
 
+  const onRetryGeneration = useCallback((generationId: string) => {
+    void retryGeneration(generationId);
+  }, [retryGeneration]);
+
   return {
     headerProps: {
       projects: state.projects,
@@ -203,6 +207,7 @@ export function useStudio() {
       onCancelDeleteGeneration: () => dispatchUi({ type: 'clear-delete-generation' }),
       onDeleteGeneration: deleteGeneration,
       onDownload,
+      onRetryGeneration,
       onResolveMediaUrl: ensureMediaUrl,
       onAddScene: addScene,
       onCreateInScene: (sceneId: string) => { dispatchUserStudio({ type: 'set-active-scene', sceneId }); dispatchUi({ type: 'open-composer' }); }
@@ -225,7 +230,8 @@ export function useStudio() {
       onAskDeleteGeneration: (generationId: string) => dispatchUi({ type: 'request-delete-generation', generationId }),
       onCancelDeleteGeneration: () => dispatchUi({ type: 'clear-delete-generation' }),
       onDeleteGeneration: deleteGeneration,
-      onDownload
+      onDownload,
+      onRetryGeneration
     }
   };
 }

@@ -13,11 +13,14 @@ import type { ImageGenerationAdapter } from '../provider/imageAdapter.js';
 import { VideoProviderError, type VideoGenerationAdapter } from '../provider/videoAdapter.js';
 import { BytePlusTosStorageAdapter } from '../storage/byteplusTosStorage.js';
 import type { GetObjectInput, ObjectStorageAdapter, PresignGetInput, PutObjectInput } from '../storage/storageAdapter.js';
+import { HttpStatusError, type RetryPolicy } from '../retry.js';
 
 const catalog = loadModelCatalog();
 const imageModel = catalog.models.find((model) => model.id === 'seedream-5-0-lite-260128')!;
 const videoModel = catalog.models.find((model) => model.modality === 'video')!;
 const testLogger = { info() {}, warn() {}, error() {} };
+const fastRetryPolicy: RetryPolicy = { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 5, factor: 2, jitter: 0 };
+const noRetryPolicy: RetryPolicy = { maxAttempts: 1, baseDelayMs: 1, maxDelayMs: 5, factor: 2, jitter: 0 };
 
 function testConfig(options: { includeVideo?: boolean; includeGemini?: boolean } = {}): ProviderConfig {
   const configuredModels = catalog.models.filter((model) => model.provider === 'byteplus' && (model.modality === 'image' || (options.includeVideo && model.modality === 'video')));
@@ -500,7 +503,7 @@ describe('adapter error context', () => {
       if (url === 'https://provider.example/last.jpg') return new Response(Buffer.from('jpg'), { status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': '3' } });
       return new Response('not found', { status: 404 });
     };
-    const adapter = new BytePlusVideoAdapter({ baseUrl: 'https://ark.example.test', apiKeyEnv: 'TEST_MODELARK_API_KEY', modelEndpointIds: {} }, fetchImpl, { pollIntervalMs: 1, pollTimeoutMs: 100, fetchTimeoutMs: 5 });
+    const adapter = new BytePlusVideoAdapter({ baseUrl: 'https://ark.example.test', apiKeyEnv: 'TEST_MODELARK_API_KEY', modelEndpointIds: {} }, fetchImpl, { pollIntervalMs: 1, pollTimeoutMs: 100, fetchTimeoutMs: 5, retryPolicy: noRetryPolicy });
     await assert.rejects(
       adapter.generate({ model: videoModel, endpointId: 'endpoint-video', prompt: 'motion', params: {}, references: [] }),
       /timed out/
@@ -528,7 +531,7 @@ describe('adapter error context', () => {
       if (url === 'https://provider.example/last.jpg') return new Response(Buffer.from('jpg'), { status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': '3' } });
       return new Response('not found', { status: 404 });
     };
-    const adapter = new BytePlusVideoAdapter({ baseUrl: 'https://ark.example.test', apiKeyEnv: 'TEST_MODELARK_API_KEY', modelEndpointIds: {} }, fetchImpl, { pollIntervalMs: 1, pollTimeoutMs: 100, fetchTimeoutMs: 5 });
+    const adapter = new BytePlusVideoAdapter({ baseUrl: 'https://ark.example.test', apiKeyEnv: 'TEST_MODELARK_API_KEY', modelEndpointIds: {} }, fetchImpl, { pollIntervalMs: 1, pollTimeoutMs: 100, fetchTimeoutMs: 5, retryPolicy: noRetryPolicy });
     await assert.rejects(
       adapter.generate({ model: videoModel, endpointId: 'endpoint-video', prompt: 'motion', params: {}, references: [] }),
       /timed out/
@@ -545,7 +548,7 @@ describe('adapter error context', () => {
         reject(new DOMException('aborted', 'AbortError'));
       }, { once: true });
     });
-    const createAdapter = new BytePlusVideoAdapter({ baseUrl: 'https://ark.example.test', apiKeyEnv: 'TEST_MODELARK_API_KEY', modelEndpointIds: {} }, hangingCreate, { fetchTimeoutMs: 5, pollIntervalMs: 1, pollTimeoutMs: 100 });
+    const createAdapter = new BytePlusVideoAdapter({ baseUrl: 'https://ark.example.test', apiKeyEnv: 'TEST_MODELARK_API_KEY', modelEndpointIds: {} }, hangingCreate, { fetchTimeoutMs: 5, pollIntervalMs: 1, pollTimeoutMs: 100, retryPolicy: noRetryPolicy, pollRetryPolicy: noRetryPolicy });
     await assert.rejects(createAdapter.generate({ model: videoModel, endpointId: 'endpoint-video', prompt: 'motion', params: {}, references: [] }), /create timed out/);
     assert.equal(createAborted, true);
 
@@ -560,7 +563,7 @@ describe('adapter error context', () => {
         }, { once: true });
       });
     };
-    const retrieveAdapter = new BytePlusVideoAdapter({ baseUrl: 'https://ark.example.test', apiKeyEnv: 'TEST_MODELARK_API_KEY', modelEndpointIds: {} }, hangingRetrieve, { fetchTimeoutMs: 5, pollIntervalMs: 1, pollTimeoutMs: 100 });
+    const retrieveAdapter = new BytePlusVideoAdapter({ baseUrl: 'https://ark.example.test', apiKeyEnv: 'TEST_MODELARK_API_KEY', modelEndpointIds: {} }, hangingRetrieve, { fetchTimeoutMs: 5, pollIntervalMs: 1, pollTimeoutMs: 100, retryPolicy: noRetryPolicy, pollRetryPolicy: noRetryPolicy });
     await assert.rejects(retrieveAdapter.generate({ model: videoModel, endpointId: 'endpoint-video', prompt: 'motion', params: {}, references: [] }), /retrieve timed out/);
     assert.equal(retrieveAborted, true);
   });
@@ -629,7 +632,7 @@ describe('generation routes', () => {
   };
 
   before(async () => {
-    const app = createApp({ catalog, config: testConfig(), imageAdapter, storageAdapter, logger: testLogger, production: false });
+    const app = createApp({ catalog, config: testConfig(), imageAdapter, storageAdapter, logger: testLogger, production: false, retryPolicy: fastRetryPolicy, mediaRetryPolicy: fastRetryPolicy });
     await new Promise<void>((resolve) => {
       server = app.listen(0, () => resolve());
     });
@@ -775,11 +778,11 @@ describe('generation routes', () => {
     assert.match(text, /"status":"complete"/);
   });
 
-  it('fails jobs safely when the provider or storage adapter fails', async () => {
+  it('fails jobs safely when the provider or storage adapter fails and allows retrying storage failures without regenerating', async () => {
     providerFails = true;
     const accepted = await fetch(`${baseUrl}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(validPayload()) });
     const body = await accepted.json() as { jobId: string };
-    type FailureStatus = { status: string; error?: string; progress?: { label?: string } };
+    type FailureStatus = { status: string; error?: string; progress?: { label?: string }; retryable?: boolean; failedStage?: string; result?: { media?: { key: string } } };
     let status: FailureStatus | null = null;
     for (let i = 0; i < 20; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -789,8 +792,13 @@ describe('generation routes', () => {
     assert.equal(status?.status, 'failed');
     assert.equal(status?.error, 'Failed to generate image');
     assert.equal(status?.progress?.label, 'Failed to generate image');
+    assert.equal(status?.retryable, false);
+    const rejectedRetry = await fetch(`${baseUrl}/api/generate/${body.jobId}/retry`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(rejectedRetry.status, 400);
+
     providerFails = false;
     storageFails = true;
+    const generateCallsBefore = calls.filter((entry) => entry.startsWith('generate:')).length;
     const acceptedStorage = await fetch(`${baseUrl}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(validPayload()) });
     const storageBody = await acceptedStorage.json() as { jobId: string };
     for (let i = 0; i < 20; i += 1) {
@@ -799,9 +807,22 @@ describe('generation routes', () => {
       if (status.status === 'failed') break;
     }
     assert.equal(status?.status, 'failed');
-    assert.equal(status?.error, 'Failed to generate image');
-    assert.equal(status?.progress?.label, 'Failed to generate image');
+    assert.equal(status?.progress?.label, 'Failed to save image');
+    assert.equal(status?.retryable, true);
+    assert.equal(status?.failedStage, 'upload_image');
+    assert.equal(calls.filter((entry) => entry.startsWith('generate:')).length, generateCallsBefore + 1);
+
     storageFails = false;
+    const retryResponse = await fetch(`${baseUrl}/api/generate/${storageBody.jobId}/retry`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(retryResponse.status, 202);
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      status = await (await fetch(`${baseUrl}/api/generate/${storageBody.jobId}/status`)).json() as FailureStatus;
+      if (status.status === 'complete') break;
+    }
+    assert.equal(status?.status, 'complete');
+    assert.ok(status?.result?.media?.key);
+    assert.equal(calls.filter((entry) => entry.startsWith('generate:')).length, generateCallsBefore + 1);
   });
 
   it('logs provider failure details without exposing them in job status', async () => {
@@ -904,7 +925,10 @@ describe('generation routes', () => {
     assert.equal(status?.status, 'failed');
     assert.equal(status?.progress?.label, 'Failed to generate video');
     assert.equal(status?.error, 'Prompt violates the content policy');
+    assert.equal((status as { retryable?: boolean })?.retryable, false);
     assert.doesNotMatch(JSON.stringify(status), /req_123|task_456|Request ID|task_id/);
+    const retryRejected = await fetch(`http://127.0.0.1:${address.port}/api/generate/${accepted.jobId}/retry`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(retryRejected.status, 400);
     await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
   });
 
@@ -1034,8 +1058,9 @@ describe('generation routes', () => {
     await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
   });
 
-  it('fails video jobs without result media when thumbnail upload fails after MP4 upload', async () => {
+  it('preserves uploaded MP4 and allows retrying thumbnail upload with a full fresh retry budget', async () => {
     const routeCalls: string[] = [];
+    let thumbAttempts = 0;
     const routeVideoAdapter: VideoGenerationAdapter = {
       async generate(input) {
         routeCalls.push(`video:${input.endpointId}`);
@@ -1049,7 +1074,12 @@ describe('generation routes', () => {
     const routeStorage: ObjectStorageAdapter = {
       async putObject(input: PutObjectInput) {
         routeCalls.push(`put:${input.contentType}:${input.key}`);
-        if (input.contentType === 'image/jpeg') throw new Error('mock thumbnail upload failed');
+        if (input.contentType === 'image/jpeg') {
+          thumbAttempts += 1;
+          // Exhaust all 3 initial attempts AND fail the first 2 attempts of the manual retry,
+          // succeeding on attempt 3 of the manual retry (attempt #6 overall) to verify full retry reset.
+          if (thumbAttempts <= 5) throw new HttpStatusError('mock thumbnail upload failed', 503);
+        }
         return { provider: 'byteplus-tos', key: input.key, contentType: input.contentType, size: input.body.length, createdAt: new Date().toISOString(), bucket: 'lucidio-test', region: 'test-region' };
       },
       async presignGet(input: PresignGetInput) {
@@ -1062,23 +1092,247 @@ describe('generation routes', () => {
         routeCalls.push(`delete:${key}`);
       }
     };
-    const app = createApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter: routeStorage, logger: testLogger, production: false });
+    const app = createApp({
+      catalog,
+      config: testConfig({ includeVideo: true }),
+      imageAdapter,
+      videoAdapter: routeVideoAdapter,
+      storageAdapter: routeStorage,
+      logger: testLogger,
+      production: false,
+      retryPolicy: fastRetryPolicy,
+      mediaRetryPolicy: fastRetryPolicy
+    });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
-    const response = await fetch(`http://127.0.0.1:${address.port}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(videoPayload()) });
+    const root = `http://127.0.0.1:${address.port}`;
+    const response = await fetch(`${root}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(videoPayload()) });
     assert.equal(response.status, 202);
     const accepted = await response.json() as { jobId: string };
-    type FailedStatus = { status: string; result?: unknown };
-    let status: FailedStatus | null = null;
-    for (let i = 0; i < 20; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      status = await (await fetch(`http://127.0.0.1:${address.port}/api/generate/${accepted.jobId}/status`)).json() as FailedStatus;
+    type JobStatus = { status: string; retryable?: boolean; failedStage?: string; result?: { media?: { key: string; thumbnail?: { key: string } } } };
+    let status: JobStatus | null = null;
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      status = await (await fetch(`${root}/api/generate/${accepted.jobId}/status`)).json() as JobStatus;
       if (status.status === 'failed') break;
     }
     assert.equal(status?.status, 'failed');
+    assert.equal(status?.retryable, true);
+    assert.equal(status?.failedStage, 'upload_thumbnail');
     assert.equal(status?.result, undefined);
-    assert(routeCalls.some((call) => call.startsWith('delete:')));
+    assert.equal(thumbAttempts, 3);
+    assert.equal(routeCalls.some((call) => call.startsWith('delete:')), false, 'uploaded MP4 must be preserved for retry');
+
+    const retryResponse = await fetch(`${root}/api/generate/${accepted.jobId}/retry`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(retryResponse.status, 202);
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      status = await (await fetch(`${root}/api/generate/${accepted.jobId}/status`)).json() as JobStatus;
+      if (status.status === 'complete') break;
+    }
+    assert.equal(status?.status, 'complete');
+    assert.ok(status?.result?.media?.key);
+    assert.ok(status?.result?.media?.thumbnail?.key);
+    assert.equal(thumbAttempts, 6);
+    assert.equal(routeCalls.filter((call) => call.startsWith('video:')).length, 1, 'video generation must not re-run');
+    assert.equal(routeCalls.filter((call) => call.startsWith('put:video/mp4:')).length, 1, 'MP4 upload must not re-run');
+    await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
+  });
+
+  it('retries transient video upload errors automatically without failing the job', async () => {
+    let mp4Attempts = 0;
+    let videoGenerates = 0;
+    const routeVideoAdapter: VideoGenerationAdapter = {
+      async generate(input) {
+        videoGenerates += 1;
+        return {
+          video: { bytes: Buffer.from('fake mp4'), contentType: 'video/mp4', durationSeconds: 5 },
+          thumbnail: { bytes: Buffer.from('fake jpg'), contentType: 'image/jpeg' },
+          providerTask: { provider: 'byteplus', taskId: 'task-auto-retry', modelId: input.model.id }
+        };
+      }
+    };
+    const routeStorage: ObjectStorageAdapter = {
+      async putObject(input: PutObjectInput) {
+        if (input.contentType === 'video/mp4') {
+          mp4Attempts += 1;
+          if (mp4Attempts < 3) throw new Error('BytePlus TOS upload timed out.');
+        }
+        return { provider: 'byteplus-tos', key: input.key, contentType: input.contentType, size: input.body.length, createdAt: new Date().toISOString(), bucket: 'lucidio-test', region: 'test-region' };
+      },
+      async presignGet(input: PresignGetInput) {
+        return { url: `https://signed.example.test/${input.key}`, expiresAt: new Date(Date.now() + 60_000).toISOString(), contentType: input.contentType, filename: input.filename };
+      },
+      async getObject(input: GetObjectInput) {
+        return { body: Buffer.from('fake image'), contentType: input.contentType ?? 'image/jpeg', size: 10 };
+      }
+    };
+    const app = createApp({
+      catalog,
+      config: testConfig({ includeVideo: true }),
+      imageAdapter,
+      videoAdapter: routeVideoAdapter,
+      storageAdapter: routeStorage,
+      logger: testLogger,
+      production: false,
+      retryPolicy: fastRetryPolicy,
+      mediaRetryPolicy: fastRetryPolicy
+    });
+    const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
+    const address = tempServer.address();
+    assert(address && typeof address === 'object');
+    const root = `http://127.0.0.1:${address.port}`;
+    const response = await fetch(`${root}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(videoPayload()) });
+    const accepted = await response.json() as { jobId: string };
+    let status: { status: string } | null = null;
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      status = await (await fetch(`${root}/api/generate/${accepted.jobId}/status`)).json() as { status: string };
+      if (status.status === 'complete' || status.status === 'failed') break;
+    }
+    assert.equal(status?.status, 'complete');
+    assert.equal(videoGenerates, 1);
+    assert.equal(mp4Attempts, 3);
+    await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
+  });
+
+  it('refreshes expired provider thumbnail URLs on manual retry and supports restart recovery', async () => {
+    let taskCreates = 0;
+    let refreshes = 0;
+    let thumbDownloads = 0;
+    let mp4Uploads = 0;
+    const stagedVideoAdapter: VideoGenerationAdapter = {
+      async generate() { throw new Error('staged path should be used'); },
+      async generateTask(input) {
+        taskCreates += 1;
+        return {
+          providerTask: { provider: 'byteplus', taskId: 'task-staged-1', modelId: input.model.id, completedAt: new Date().toISOString() },
+          videoSource: { kind: 'url', url: 'https://provider.example/v1.mp4' },
+          thumbnailSource: { kind: 'url', url: 'https://provider.example/expired-thumb.jpg' },
+          durationSeconds: 5
+        };
+      },
+      async refreshCompletedTask(taskId, modelId) {
+        refreshes += 1;
+        return {
+          providerTask: { provider: 'byteplus', taskId, modelId, completedAt: new Date().toISOString() },
+          videoSource: { kind: 'url', url: 'https://provider.example/v2.mp4' },
+          thumbnailSource: { kind: 'url', url: 'https://provider.example/fresh-thumb.jpg' },
+          durationSeconds: 5
+        };
+      },
+      async downloadVideo() {
+        return { bytes: Buffer.from('mp4-bytes'), contentType: 'video/mp4', durationSeconds: 5 };
+      },
+      async prepareThumbnail(task) {
+        thumbDownloads += 1;
+        if (task.thumbnailSource.kind === 'url' && task.thumbnailSource.url.includes('expired')) {
+          if (thumbDownloads <= 3) throw new HttpStatusError('BytePlus thumbnail download failed (503).', 503);
+          throw new HttpStatusError('BytePlus thumbnail download failed (403).', 403);
+        }
+        return { bytes: Buffer.from('jpg-bytes'), contentType: 'image/jpeg' };
+      }
+    };
+    const stagedStorage: ObjectStorageAdapter = {
+      async putObject(input: PutObjectInput) {
+        if (input.contentType === 'video/mp4') mp4Uploads += 1;
+        return { provider: 'byteplus-tos', key: input.key, contentType: input.contentType, size: input.body.length, createdAt: new Date().toISOString(), bucket: 'lucidio-test', region: 'test-region' };
+      },
+      async presignGet(input: PresignGetInput) {
+        return { url: `https://signed.example.test/${input.key}`, expiresAt: new Date(Date.now() + 60_000).toISOString(), contentType: input.contentType, filename: input.filename };
+      },
+      async getObject(input: GetObjectInput) {
+        return { body: Buffer.from('img'), contentType: input.contentType ?? 'image/jpeg', size: 3 };
+      }
+    };
+
+    const app = createApp({
+      catalog,
+      config: testConfig({ includeVideo: true }),
+      imageAdapter,
+      videoAdapter: stagedVideoAdapter,
+      storageAdapter: stagedStorage,
+      logger: testLogger,
+      production: false,
+      retryPolicy: fastRetryPolicy,
+      mediaRetryPolicy: fastRetryPolicy
+    });
+    const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
+    const address = tempServer.address();
+    assert(address && typeof address === 'object');
+    const root = `http://127.0.0.1:${address.port}`;
+
+    const accepted = await (await fetch(`${root}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(videoPayload()) })).json() as { jobId: string };
+    type RecoveryStatus = { status: string; retryable?: boolean; failedStage?: string; recovery?: { modelId: string; generationId?: string; providerTask?: { provider: string; taskId: string; modelId: string }; uploadedVideo?: { key: string; contentType: string; size: number; createdAt: string; provider: string } } };
+    let status: RecoveryStatus | null = null;
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      status = await (await fetch(`${root}/api/generate/${accepted.jobId}/status`)).json() as RecoveryStatus;
+      if (status.status === 'failed') break;
+    }
+    assert.equal(status?.status, 'failed');
+    assert.equal(status?.retryable, true);
+    assert.equal(status?.failedStage, 'download_thumbnail');
+    assert.equal(mp4Uploads, 1);
+    assert.ok(status?.recovery?.uploadedVideo?.key);
+
+    // Manual retry gets 403 on expired thumbnail URL -> refreshes provider task -> downloads fresh thumbnail -> completes!
+    const retryRes = await fetch(`${root}/api/generate/${accepted.jobId}/retry`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(retryRes.status, 202);
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      status = await (await fetch(`${root}/api/generate/${accepted.jobId}/status`)).json() as RecoveryStatus;
+      if (status.status === 'complete') break;
+    }
+    assert.equal(status?.status, 'complete');
+    assert.equal(taskCreates, 1);
+    assert.equal(mp4Uploads, 1);
+    assert.equal(refreshes, 1);
+
+    // Verify server-restart fallback recovery on a fresh app instance with empty JobStore
+    const restartedApp = createApp({
+      catalog,
+      config: testConfig({ includeVideo: true }),
+      imageAdapter,
+      videoAdapter: stagedVideoAdapter,
+      storageAdapter: stagedStorage,
+      logger: testLogger,
+      production: false,
+      retryPolicy: fastRetryPolicy,
+      mediaRetryPolicy: fastRetryPolicy
+    });
+    const restartedServer = await new Promise<Server>((resolve) => { const s = restartedApp.listen(0, () => resolve(s)); });
+    const restartedAddr = restartedServer.address();
+    assert(restartedAddr && typeof restartedAddr === 'object');
+    const restartedRoot = `http://127.0.0.1:${restartedAddr.port}`;
+    const recoveredVideoKey = createGenerationObjectKey('generations', 'job_restarted', 'gen_rec', 'video/mp4');
+    const restartRetry = await fetch(`${restartedRoot}/api/generate/job_restarted/retry`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        recovery: {
+          modelId: videoModel.id,
+          generationId: 'gen_rec',
+          providerTask: { provider: 'byteplus', taskId: 'task-staged-1', modelId: videoModel.id },
+          uploadedVideo: { provider: 'byteplus-tos', key: recoveredVideoKey, contentType: 'video/mp4', size: 9, createdAt: new Date().toISOString() }
+        }
+      })
+    });
+    assert.equal(restartRetry.status, 202);
+    type RestartedStatus = { status: string; result?: { media?: { key: string; thumbnail?: { key: string } } } };
+    let restartedStatus: RestartedStatus | null = null;
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      restartedStatus = await (await fetch(`${restartedRoot}/api/generate/job_restarted/status`)).json() as RestartedStatus;
+      if (restartedStatus.status === 'complete' || restartedStatus.status === 'failed') break;
+    }
+    assert.equal(restartedStatus?.status, 'complete');
+    assert.equal(restartedStatus?.result?.media?.key, recoveredVideoKey);
+    assert.ok(restartedStatus?.result?.media?.thumbnail?.key);
+    assert.equal(mp4Uploads, 1, 'restarted recovery must reuse already-uploaded MP4');
+
+    await new Promise<void>((resolve, reject) => restartedServer.close((error) => error ? reject(error) : resolve()));
     await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
   });
 
@@ -1226,6 +1480,42 @@ describe('generation routes', () => {
     assert.equal(metadata.format, 'webp');
     assert((metadata.width ?? 0) <= 320);
     assert((metadata.height ?? 0) <= 320);
+    await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
+  });
+
+  it('retries transient storage read errors on POST /api/media/thumbnail', async () => {
+    const source = await sharp({ create: { width: 640, height: 360, channels: 3, background: '#6366f1' } }).jpeg().toBuffer();
+    const imageKey = createGenerationObjectKey('generations', 'job_123', 'gen_thumb_retry', 'image/jpeg');
+    let getAttempts = 0;
+    const routeStorage: ObjectStorageAdapter = {
+      async putObject(input: PutObjectInput) {
+        return { provider: 'byteplus-tos', key: input.key, contentType: input.contentType, size: input.body.length, createdAt: new Date().toISOString() };
+      },
+      async presignGet(input: PresignGetInput) {
+        return { url: `https://signed.example.test/${input.key}`, expiresAt: new Date(Date.now() + 60_000).toISOString(), contentType: input.contentType, filename: input.filename };
+      },
+      async getObject() {
+        getAttempts += 1;
+        if (getAttempts < 3) throw new HttpStatusError('BytePlus TOS download failed (503): temporary', 503);
+        return { body: source, contentType: 'image/jpeg', size: source.length };
+      }
+    };
+    const app = createApp({
+      catalog,
+      config: testConfig(),
+      imageAdapter,
+      storageAdapter: routeStorage,
+      logger: testLogger,
+      production: false,
+      mediaRetryPolicy: fastRetryPolicy
+    });
+    const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
+    const address = tempServer.address();
+    assert(address && typeof address === 'object');
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/media/thumbnail`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: imageKey, contentType: 'image/jpeg', assetRole: 'primary' }) });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'image/webp');
+    assert.equal(getAttempts, 3);
     await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
   });
 

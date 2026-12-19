@@ -1,5 +1,5 @@
 import { useEffect, type KeyboardEvent, type MouseEvent } from 'react';
-import { Download, Orbit, Star, Trash2, Volume2, VolumeX } from 'lucide-react';
+import { Download, Orbit, RotateCw, Star, Trash2, Volume2, VolumeX } from 'lucide-react';
 import type { Generation, ModelCatalog } from '../types';
 import type { ResolveMediaUrl } from '../app/useMediaUrls';
 import type { GalleryViewMode } from '../state/uiReducer';
@@ -24,6 +24,7 @@ interface GenerationCardProps {
   onCancelDelete: () => void;
   onDelete: (sceneId: string, generationId: string) => void;
   onDownload: (generation: Generation) => void;
+  onRetry: (generationId: string) => void;
 }
 
 export function GenerationCard({
@@ -41,7 +42,8 @@ export function GenerationCard({
   onAskDelete,
   onCancelDelete,
   onDelete,
-  onDownload
+  onDownload,
+  onRetry
 }: GenerationCardProps) {
   const model = modelById(catalog, generation.modelId);
   const isVideo = generation.type === 'video';
@@ -49,6 +51,7 @@ export function GenerationCard({
   const hasThumbnail = viewMode !== 'compact-list';
   const pending = generation.status === 'queued' || generation.status === 'running' || generation.status === 'uploading';
   const failed = generation.status === 'failed';
+  const canRetry = failed && Boolean(generation.retryable && generation.jobId);
   const hasStatusOverlay = pending || failed;
   const pendingVideoList = isList && isVideo && pending;
   const previewRole = previewAssetRole(generation);
@@ -60,8 +63,12 @@ export function GenerationCard({
   const thumbnailStatusLabel = isList && failed ? 'Failed' : isList ? progressLabel : rowStatusLabel;
 
   useEffect(() => {
-    if (hasThumbnail && generation.media && !mediaUrl) void onResolveMediaUrl(generation, 'thumbnail', previewRole);
-  }, [generation.id, generation.media?.key, hasThumbnail, mediaUrl, onResolveMediaUrl, previewRole]);
+    if (hasThumbnail && generation.media && !mediaUrl) {
+      void onResolveMediaUrl(generation, 'thumbnail', previewRole).catch(() => {
+        thumbnailMedia.markResolveFailed();
+      });
+    }
+  }, [generation.id, generation.media?.key, hasThumbnail, mediaUrl, onResolveMediaUrl, previewRole, thumbnailMedia.markResolveFailed]);
 
   const openPreview = () => onPreview(generation.id);
 
@@ -77,44 +84,106 @@ export function GenerationCard({
     openPreview();
   };
 
+  const showInteractiveGridRetry = !isList && canRetry;
+  const showThumbnailRetry = !isList && !hasStatusOverlay && Boolean(generation.media) && thumbnailMedia.failed;
+
   const thumbnail = hasThumbnail && (
-    <button
-      className="thumb"
-      type="button"
-      style={palStyle(generation.pal)}
-      onClick={(event) => {
-        event.stopPropagation();
-        openPreview();
-      }}
-      aria-label="Preview generation"
-    >
-      {thumbnailMedia.visibleUrl && <img className="media-img" src={thumbnailMedia.visibleUrl} alt={generation.prompt} onError={thumbnailMedia.onError} />}
-      {pendingVideoList && (
-        <div className="status-overlay progress-only">
-          <span className="status-spinner" aria-hidden="true" />
-        </div>
-      )}
-      {!pendingVideoList && hasStatusOverlay && (
-        <div className={failed ? 'status-overlay error' : 'status-overlay'}>
+    <div className="thumb-wrap">
+      <button
+        className="thumb"
+        type="button"
+        style={palStyle(generation.pal)}
+        onClick={(event) => {
+          event.stopPropagation();
+          openPreview();
+        }}
+        aria-label="Preview generation"
+      >
+        {thumbnailMedia.visibleUrl && <img className="media-img" src={thumbnailMedia.visibleUrl} alt={generation.prompt} onError={thumbnailMedia.onError} />}
+        {pendingVideoList && (
+          <div className="status-overlay progress-only">
+            <span className="status-spinner" aria-hidden="true" />
+          </div>
+        )}
+        {!pendingVideoList && hasStatusOverlay && !showInteractiveGridRetry && (
+          <div className={failed ? 'status-overlay error' : 'status-overlay'}>
+            <b>{thumbnailStatusLabel}</b>
+            {pending && !isList && <i aria-hidden="true" />}
+            {failed && isVideo && !isList && <span className="status-details-link">Show Details</span>}
+          </div>
+        )}
+        {isVideo && !hasStatusOverlay && !showThumbnailRetry && (
+          <>
+            <span className="duration">{fmtDur(generation.length)}</span>
+            <i className="play" />
+          </>
+        )}
+      </button>
+      {showInteractiveGridRetry && (
+        <div className="status-overlay error">
           <b>{thumbnailStatusLabel}</b>
-          {pending && !isList && <i aria-hidden="true" />}
-          {failed && isVideo && !isList && <span className="status-details-link">Show Details</span>}
+          <div className="status-overlay-actions">
+            <button
+              type="button"
+              className="status-retry-button"
+              onClick={(event) => {
+                event.stopPropagation();
+                onRetry(generation.id);
+              }}
+            >
+              <RotateCw size={12} strokeWidth={2.3} /> Retry
+            </button>
+            <button
+              type="button"
+              className="status-details-button"
+              onClick={(event) => {
+                event.stopPropagation();
+                openPreview();
+              }}
+            >
+              Details
+            </button>
+          </div>
         </div>
       )}
-      {isVideo && !hasStatusOverlay && (
-        <>
-          <span className="duration">{fmtDur(generation.length)}</span>
-          <i className="play" />
-        </>
+      {showThumbnailRetry && (
+        <div className="status-overlay">
+          <b>Thumbnail unavailable</b>
+          <div className="status-overlay-actions">
+            <button
+              type="button"
+              className="status-retry-button"
+              disabled={thumbnailMedia.retrying}
+              onClick={(event) => {
+                event.stopPropagation();
+                thumbnailMedia.retry();
+              }}
+            >
+              <RotateCw size={12} strokeWidth={2.3} /> {thumbnailMedia.retrying ? 'Retrying…' : 'Retry'}
+            </button>
+          </div>
+        </div>
       )}
-    </button>
+    </div>
   );
 
   const statusLine = isList && hasStatusOverlay && (
     <div className={`${failed ? 'gen-status-line failed' : 'gen-status-line'} ${pending ? 'in-progress' : ''}`}>
       {pendingVideoList && !hasThumbnail && <span className="status-spinner" aria-hidden="true" />}
       <span>{rowStatusLabel}</span>
-      {failed && isVideo && (
+      {canRetry && (
+        <button
+          type="button"
+          className="status-retry-inline"
+          onClick={(event) => {
+            event.stopPropagation();
+            onRetry(generation.id);
+          }}
+        >
+          <RotateCw size={12} strokeWidth={2.3} /> Retry
+        </button>
+      )}
+      {failed && (isVideo || canRetry) && (
         <button
           type="button"
           onClick={(event) => {
