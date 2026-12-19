@@ -28,11 +28,15 @@ sourceDocs:
   - title: Gemini API Veo video generation
     url: https://ai.google.dev/gemini-api/docs/veo
     lastReviewed: '2026-07-24'
+  - title: OpenRouter Video Generation API
+    url: https://openrouter.ai/docs/api_reference/videos
+    lastReviewed: '2026-12-19'
 notes:
   - The base Seedream 5.0 ID seedream-5-0-260128 is excluded because it is no longer available in the target ModelArk model list as of 2026-10-04.
   - Older API-reference-only Seedream 3.0 and Seededit variants are intentionally excluded from this first catalog.
   - Gemini models carry provider gemini and use the catalog id directly as the API model name (no endpoint mapping). Nano Banana image and Omni Flash video use the Interactions API; Veo uses predictLongRunning + operation polling. Imagen (deprecated) and legacy gemini-2.5-flash-image are intentionally excluded.
-  - Gemini video (Veo, Omni Flash) returns only an MP4; Lucidio extracts the first frame as the thumbnail server-side. Omni Flash is a public-preview model and its retrieval mechanics may change.
+  - Gemini video (Veo, Omni Flash) and OpenRouter video models return only an MP4; Lucidio extracts the first frame as the thumbnail server-side. Omni Flash is a public-preview model and its retrieval mechanics may change.
+  - OpenRouter video models carry provider openrouter, target the standardized /api/v1/videos endpoint, and use the catalog id directly as the API model slug (no endpoint mapping). Meta Muse Video 2 always renders synchronized audio (generate_audio is omitted from parameters because OpenRouter rejects generate_audio=false on always-audio models) and accepts reference images/videos via input_references (supported_frame_images is empty). Alibaba Wan 3.0 supports either frame_images (first_frame/last_frame) or input_references (mutually exclusive), plus optional generate_audio and seed.
   - Dreamina Seedance 2.5 request parameter names/enums are carried over from the Seedance 2.0 schema (same task-based /api/v3/contents/generations/tasks endpoint) pending confirmation against BytePlus's API reference; capabilities (resolution, duration, aspect ratios, audio) are sourced from BytePlus's public console/marketing pages as of 2026-08-12.
   - Seedream 5.5, 5.0 Pro, and 5.0 Flash image-generation capabilities and sizes follow BytePlus's Dola Seedream tutorials reviewed on 2026-11-14. Layer decomposition is a separate API flow and is excluded from these single-output catalog entries. Seedream 5.5 and 5.0 Pro/Flash do not support sequential_image_generation; Seedream 5.5 additionally supports native RGBA background control (auto, transparent, opaque) requiring png output when transparent.
 models:
@@ -572,3 +576,60 @@ models:
       - { name: resolution, type: string, required: false, enum: [720p], default: 720p }
       - { name: ratio, type: string, required: false, enum: [16:9, 9:16], default: 16:9 }
       - { name: duration, type: integer, required: false, minimum: 3, maximum: 10, default: 6 }
+
+  # --- OpenRouter ---
+
+  - id: meta/muse-video-2
+    displayName: Muse Video 2
+    provider: openrouter
+    family: muse
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - multimodal-reference-to-video
+        - video-modification
+        - video-extension
+      resolutions: [720p]
+      frameRates: [24]
+      durationSeconds: { minimum: 4, maximum: 30 }
+      aspectRatios: [16:9, 9:16, 1:1, 4:3, 3:4, 21:9]
+      maxReferenceImages: 20
+      maxReferenceVideos: 5
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [720p], default: 720p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 9:16, 1:1, 4:3, 3:4, 21:9], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 4, maximum: 30, default: 5 }
+      - { name: task, type: string, required: false, enum: [generate, edit, extend], default: generate, notes: Use edit or extend with one source video reference. }
+
+  - id: alibaba/wan-3.0
+    displayName: Wan 3.0
+    provider: openrouter
+    family: wan
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+        - video-reference
+      resolutions: [480p, 720p, 1080p]
+      frameRates: [24]
+      durationSeconds: { minimum: 2, maximum: 30 }
+      aspectRatios: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9]
+      maxReferenceImages: 10
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [480p, 720p, 1080p], default: 1080p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 2, maximum: 30, default: 5 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 2147483647 }

@@ -2,11 +2,14 @@
 # Secret values are read from environment variables only; do not place secrets here.
 # Seedream entries configure image generation; Seedance entries configure video generation.
 # Video generation stores an MP4 plus the returned last-frame thumbnail in object storage.
-# At least one provider (byteplus or gemini) must be configured; both may coexist.
-# Gemini models (Nano Banana image, Veo/Omni Flash video) need no per-model endpoint mapping;
-# the catalog model id is used directly as the API model name, and Gemini video thumbnails are
-# extracted from the first frame server-side.
+# At least one provider (byteplus, gemini, or openrouter) must be configured; they may coexist.
+# Gemini and OpenRouter models need no per-model endpoint mapping; the catalog model id is used
+# directly as the API model name, and their video thumbnails are extracted from the first frame
+# server-side.
 providers:
+  openrouter:
+    baseUrl: https://openrouter.ai
+    apiKeyEnv: OPENROUTER_API_KEY
   gemini:
     baseUrl: https://generativelanguage.googleapis.com
     apiKeyEnv: GEMINI_API_KEY

@@ -2,9 +2,11 @@ import type { GeminiConfig } from '../providerConfig.js';
 import { getConfiguredSecret } from '../providerConfig.js';
 import type { GenerationUsage } from '../contracts.js';
 import {
+  DEFAULT_CONNECT_RETRY_POLICY,
   DEFAULT_POLL_RETRY_POLICY,
   DEFAULT_POST_GEN_RETRY_POLICY,
   HttpStatusError,
+  isPreConnectError,
   isRetryablePostGenError,
   isTransientError,
   isTransientHttpStatus,
@@ -36,6 +38,7 @@ interface GeminiOmniFlashAdapterOptions {
   extractThumbnail?: (mp4Bytes: Buffer) => Promise<VideoThumbnail>;
   retryPolicy?: RetryPolicy;
   pollRetryPolicy?: RetryPolicy;
+  connectRetryPolicy?: RetryPolicy;
 }
 
 const DEFAULTS: Required<GeminiOmniFlashAdapterOptions> = {
@@ -45,7 +48,8 @@ const DEFAULTS: Required<GeminiOmniFlashAdapterOptions> = {
   maxVideoBytes: 500 * 1024 * 1024,
   extractThumbnail: extractVideoThumbnail,
   retryPolicy: DEFAULT_POST_GEN_RETRY_POLICY,
-  pollRetryPolicy: DEFAULT_POLL_RETRY_POLICY
+  pollRetryPolicy: DEFAULT_POLL_RETRY_POLICY,
+  connectRetryPolicy: DEFAULT_CONNECT_RETRY_POLICY
 };
 
 interface OmniSnapshot {
@@ -162,11 +166,18 @@ export class GeminiOmniFlashAdapter implements VideoGenerationAdapter {
 
     let response: Response;
     try {
-      response = await geminiFetch(this.fetchImpl, `${this.config.baseUrl}/v1beta/interactions`, {
-        method: 'POST',
-        headers: geminiAuthHeaders(this.config),
-        body: JSON.stringify(body)
-      }, 'Omni Flash interaction timed out.', input.signal, this.options.createTimeoutMs);
+      response = await withRetry(
+        () => geminiFetch(this.fetchImpl, `${this.config.baseUrl}/v1beta/interactions`, {
+          method: 'POST',
+          headers: geminiAuthHeaders(this.config),
+          body: JSON.stringify(body)
+        }, 'Omni Flash interaction timed out.', input.signal, this.options.createTimeoutMs),
+        {
+          policy: this.options.connectRetryPolicy,
+          signal: input.signal,
+          isRetryable: (error) => isPreConnectError(error, input.signal)
+        }
+      );
     } catch (error) {
       throw new Error(`Omni Flash interaction failed before HTTP response: ${safeNetworkError(error)}. Check providers.gemini.baseUrl and network access.`, { cause: error });
     }

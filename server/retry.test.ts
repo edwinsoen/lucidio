@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   HttpStatusError,
   computeBackoffDelayMs,
+  isPreConnectError,
   isRetryablePostGenError,
   isTransientError,
   parseRetryAfterMs,
@@ -122,6 +123,17 @@ describe('server retry utility', () => {
     assert.equal(isRetryablePostGenError(new Error('unexpected socket error')), true);
     assert.equal(isRetryablePostGenError(new HttpStatusError('forbidden', 403)), false);
     assert.equal(isRetryablePostGenError(new HttpStatusError('service unavailable', 503)), true);
+
+    const connectTimeoutCause = Object.assign(
+      new Error('Connect Timeout Error (attempted address: ark.ap-southeast.bytepluses.com:443, timeout: 10000ms)'),
+      { name: 'ConnectTimeoutError', code: 'UND_ERR_CONNECT_TIMEOUT' }
+    );
+    const wrappedFetchFail = new TypeError('fetch failed', { cause: connectTimeoutCause });
+    assert.equal(isPreConnectError(wrappedFetchFail), true);
+    assert.equal(isPreConnectError(Object.assign(new Error('dns'), { code: 'EAI_AGAIN' })), true);
+    assert.equal(isPreConnectError(new Error('BytePlus video task create timed out.')), false);
+    assert.equal(isPreConnectError(new HttpStatusError('server error', 503)), false);
+    assert.equal(isPreConnectError(new VideoProviderError('bad prompt')), false);
   });
 
   it('aborts immediately when AbortSignal fires during backoff sleep', async () => {

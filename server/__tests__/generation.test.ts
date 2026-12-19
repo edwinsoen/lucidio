@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import type { Server } from 'node:http';
 import sharp from 'sharp';
 import { createApp } from '../app.js';
+import { JobStore } from '../jobs.js';
 import { supportedReferenceIntentsForModel, validateGenerateRequest } from '../generationValidation.js';
 import { assertContentTypeMatchesKey, contentTypeForKey, createGenerationObjectKey, createReferenceObjectKey, isUploadedReferenceKey, validateObjectKey } from '../mediaKeys.js';
 import { loadModelCatalog } from '../modelCatalog.js';
@@ -22,12 +26,13 @@ const testLogger = { info() {}, warn() {}, error() {} };
 const fastRetryPolicy: RetryPolicy = { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 5, factor: 2, jitter: 0 };
 const noRetryPolicy: RetryPolicy = { maxAttempts: 1, baseDelayMs: 1, maxDelayMs: 5, factor: 2, jitter: 0 };
 
-function testConfig(options: { includeVideo?: boolean; includeGemini?: boolean } = {}): ProviderConfig {
+function testConfig(options: { includeVideo?: boolean; includeGemini?: boolean; includeOpenRouter?: boolean } = {}): ProviderConfig {
   const configuredModels = catalog.models.filter((model) => model.provider === 'byteplus' && (model.modality === 'image' || (options.includeVideo && model.modality === 'video')));
   return {
     providers: {
       byteplus: { modelArk: { baseUrl: 'https://example.test', apiKeyEnv: 'BYTEPLUS_MODELARK_API_KEY', modelEndpointIds: Object.fromEntries(configuredModels.map((model) => [model.id, `endpoint-${model.id}`])) } },
-      ...(options.includeGemini ? { gemini: { baseUrl: 'https://gen.example.test', apiKeyEnv: 'TEST_GEMINI_API_KEY' } } : {})
+      ...(options.includeGemini ? { gemini: { baseUrl: 'https://gen.example.test', apiKeyEnv: 'TEST_GEMINI_API_KEY' } } : {}),
+      ...(options.includeOpenRouter ? { openrouter: { baseUrl: 'https://openrouter.example.test', apiKeyEnv: 'TEST_OPENROUTER_API_KEY' } } : {})
     },
     storage: { provider: 'byteplus-tos', byteplusTos: { endpoint: 'https://tos.example.test', region: 'test-region', bucket: 'lucidio-test', accessKeyIdEnv: 'BYTEPLUS_TOS_ACCESS_KEY_ID', secretAccessKeyEnv: 'BYTEPLUS_TOS_SECRET_ACCESS_KEY', keyPrefix: 'generations', presignTtlSeconds: 900 } }
   };
@@ -568,6 +573,36 @@ describe('adapter error context', () => {
     assert.equal(retrieveAborted, true);
   });
 
+  it('retries BytePlus video task creation on pre-connect ConnectTimeoutError without failing', async () => {
+    process.env.TEST_MODELARK_API_KEY = 'test-key';
+    let createAttempts = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v3/contents/generations/tasks') && init?.method === 'POST') {
+        createAttempts += 1;
+        if (createAttempts < 3) {
+          const cause = Object.assign(
+            new Error('Connect Timeout Error (attempted address: ark.ap-southeast.bytepluses.com:443, timeout: 10000ms)'),
+            { name: 'ConnectTimeoutError', code: 'UND_ERR_CONNECT_TIMEOUT' }
+          );
+          throw new TypeError('fetch failed', { cause });
+        }
+        return jsonResponse({ id: 'task-after-connect-retry', status: 'succeeded', output: { video_url: 'https://provider.example/v.mp4', last_frame_url: 'https://provider.example/t.jpg' } });
+      }
+      if (url === 'https://provider.example/v.mp4') return new Response(Buffer.from('mp4'), { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': '3' } });
+      if (url === 'https://provider.example/t.jpg') return new Response(Buffer.from('jpg'), { status: 200, headers: { 'content-type': 'image/jpeg', 'content-length': '3' } });
+      return new Response('not found', { status: 404 });
+    };
+    const adapter = new BytePlusVideoAdapter(
+      { baseUrl: 'https://ark.example.test', apiKeyEnv: 'TEST_MODELARK_API_KEY', modelEndpointIds: {} },
+      fetchImpl,
+      { pollIntervalMs: 1, pollTimeoutMs: 100, fetchTimeoutMs: 1000, retryPolicy: fastRetryPolicy, pollRetryPolicy: fastRetryPolicy, connectRetryPolicy: fastRetryPolicy }
+    );
+    const result = await adapter.generate({ model: videoModel, endpointId: 'endpoint-video', prompt: 'motion', params: {}, references: [] });
+    assert.equal(createAttempts, 3);
+    assert.equal(result.providerTask.taskId, 'task-after-connect-retry');
+  });
+
 
   it('emits TOS presigned URLs with RFC3986 query encoding', async () => {
     process.env.TEST_TOS_ACCESS_KEY_ID = 'test-ak';
@@ -721,12 +756,160 @@ describe('generation routes', () => {
     assert(geminiIds.includes('gemini-3-pro-image'));
     assert(geminiIds.includes('veo-3.1-generate-preview'));
     assert(geminiIds.includes('gemini-omni-flash-preview'));
-    assert.equal(body.count, catalog.models.length);
+    assert.equal(body.count, catalog.models.filter((model) => model.provider === 'byteplus' || model.provider === 'gemini').length);
+    assert.equal(body.models.some((model) => model.provider === 'openrouter'), false);
     // Veo (image-to-video-first-and-last-frames) advertises derived reference intents.
     const veoCatalog = catalog.models.find((model) => model.id === 'veo-3.1-generate-preview')!;
     const veo = body.models.find((model) => model.id === 'veo-3.1-generate-preview');
     assert.deepEqual(veo?.capabilities.referenceIntents, supportedReferenceIntentsForModel(veoCatalog));
     await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
+  });
+
+  it('exposes configured OpenRouter video models (Muse Video 2, Wan 3.0) from /api/models with derived referenceIntents', async () => {
+    const app = createApp({ catalog, config: testConfig({ includeVideo: true, includeGemini: true, includeOpenRouter: true }), imageAdapter, storageAdapter, logger: testLogger, production: false });
+    const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
+    const address = tempServer.address();
+    assert(address && typeof address === 'object');
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/models`);
+    const body = await response.json() as { count: number; models: Array<{ id: string; provider: string; modality: string; endpoint: string; capabilities: { referenceIntents?: string[] } }> };
+    assert.equal(body.count, catalog.models.length);
+
+    const muse = body.models.find((model) => model.id === 'meta/muse-video-2');
+    assert.ok(muse);
+    assert.equal(muse.provider, 'openrouter');
+    assert.equal(muse.endpoint, '/api/v1/videos');
+    assert.deepEqual(muse.capabilities.referenceIntents, ['image_reference', 'source_video']);
+
+    const wan = body.models.find((model) => model.id === 'alibaba/wan-3.0');
+    assert.ok(wan);
+    assert.equal(wan.provider, 'openrouter');
+    assert.equal(wan.endpoint, '/api/v1/videos');
+    assert.deepEqual(wan.capabilities.referenceIntents, ['image_reference', 'first_frame', 'last_frame', 'source_video']);
+    await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
+  });
+
+  it('validates OpenRouter Muse Video 2 and Wan 3.0 parameters and reference constraints', () => {
+    const imgRef = (idx: number) => ({
+      id: `img-${idx}`,
+      intent: 'image_reference',
+      media: {
+        provider: 'byteplus-tos',
+        key: `generations/job_1/0123456789abcdef01234567-img-${idx}.png`,
+        contentType: 'image/png',
+        size: 120,
+        createdAt: new Date().toISOString()
+      }
+    });
+    const vidRef = (idx: number) => ({
+      id: `vid-${idx}`,
+      intent: 'source_video',
+      media: {
+        provider: 'byteplus-tos',
+        key: `generations/job_1/0123456789abcdef01234567-vid-${idx}.mp4`,
+        contentType: 'video/mp4',
+        size: 500,
+        createdAt: new Date().toISOString()
+      }
+    });
+
+    // Muse Video 2: text-to-video, no BytePlus return_last_frame, no generate_audio param
+    const museBasic = validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      length: 12,
+      audio: true,
+      params: { task: 'generate' }
+    }), catalog);
+    assert.equal(museBasic.model.provider, 'openrouter');
+    assert.equal('return_last_frame' in museBasic.providerParams, false);
+    assert.equal('generate_audio' in museBasic.providerParams, false);
+    assert.equal(museBasic.providerParams.duration, 12);
+    assert.equal(museBasic.providerParams.task, 'generate');
+
+    // Muse Video 2 rejects first_frame / last_frame and requires exactly 1 source_video for edit/extend
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      references: [{ ...imgRef(1), intent: 'first_frame' }]
+    }), catalog), /Unsupported reference intent/);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      params: { task: 'edit' },
+      references: [imgRef(1)]
+    }), catalog), (err: unknown) => err instanceof Error && err.message === 'Source video required' && /exactly one source_video/.test((err as { details?: string }).details ?? ''));
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      params: { task: 'extend' },
+      references: [vidRef(1), vidRef(2)]
+    }), catalog), (err: unknown) => err instanceof Error && err.message === 'Source video required' && /exactly one source_video/.test((err as { details?: string }).details ?? ''));
+    const museEdit = validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      params: { task: 'edit' },
+      references: [vidRef(1), imgRef(1)]
+    }), catalog);
+    assert.equal(museEdit.references.length, 2);
+
+    // Muse Video 2 caps image_reference at 20 and source_video at 5
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      references: Array.from({ length: 21 }, (_, idx) => imgRef(idx))
+    }), catalog), (err: unknown) => err instanceof Error && err.message === 'Too many reference images' && /at most 20 reference image/.test((err as { details?: string }).details ?? ''));
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      references: Array.from({ length: 6 }, (_, idx) => vidRef(idx))
+    }), catalog), (err: unknown) => err instanceof Error && err.message === 'Too many reference videos' && /at most 5 reference video/.test((err as { details?: string }).details ?? ''));
+
+    // Wan 3.0 supports first_frame + last_frame (without forcing ratio='adaptive'), seed, generate_audio=false
+    const wanFrames = validateGenerateRequest(videoPayload({
+      modelId: 'alibaba/wan-3.0',
+      ratio: '9:16',
+      res: '1080p',
+      length: 10,
+      audio: false,
+      seed: 12345,
+      references: [
+        { ...imgRef(1), intent: 'first_frame' },
+        { ...imgRef(2), intent: 'last_frame' }
+      ]
+    }), catalog);
+    assert.equal(wanFrames.providerParams.ratio, '9:16');
+    assert.equal(wanFrames.providerParams.resolution, '1080p');
+    assert.equal(wanFrames.providerParams.generate_audio, false);
+    assert.equal(wanFrames.providerParams.seed, 12345);
+    assert.equal('return_last_frame' in wanFrames.providerParams, false);
+
+    // Wan 3.0 rejects mixing frame_images with input_references and caps image_reference at 10
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'alibaba/wan-3.0',
+      ratio: '16:9',
+      res: '1080p',
+      references: [{ ...imgRef(1), intent: 'first_frame' }, imgRef(2)]
+    }), catalog), (err: unknown) => err instanceof Error && err.message === 'Incompatible reference combination' && /cannot be combined/.test((err as { details?: string }).details ?? ''));
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'alibaba/wan-3.0',
+      ratio: '16:9',
+      res: '1080p',
+      references: Array.from({ length: 11 }, (_, idx) => imgRef(idx))
+    }), catalog), (err: unknown) => err instanceof Error && err.message === 'Too many reference images' && /at most 10 reference image/.test((err as { details?: string }).details ?? ''));
+    // Rejects server-managed OpenRouter fields in params
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'alibaba/wan-3.0',
+      ratio: '16:9',
+      res: '1080p',
+      params: { frame_images: [] }
+    }), catalog), (err: unknown) => err instanceof Error && err.message === 'Unsupported parameter' && /managed by the server/.test((err as { details?: string }).details ?? ''));
   });
 
   it('runs a mocked image job through complete object metadata', async () => {
@@ -1526,5 +1709,169 @@ describe('generation routes', () => {
     const videoKey = createGenerationObjectKey('generations', 'job_123', 'gen_video', 'video/mp4');
     const videoResponse = await fetch(`${baseUrl}/api/media/thumbnail`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: videoKey, contentType: 'video/mp4' }) });
     assert.equal(videoResponse.status, 400);
+  });
+
+  it('auto-resumes polling persisted in-flight video jobs on server restart and fails unresumable queued jobs cleanly', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lucidio-jobs-test-'));
+    const persistPath = path.join(tempDir, 'jobs.json');
+    try {
+      const store1 = new JobStore({ persistPath, logger: testLogger });
+      const orphanedQueued = store1.create({ modality: 'image', modelId: imageModel.id, keyPrefix: 'generations' });
+
+      const firstVideoAdapter: VideoGenerationAdapter = {
+        async generate() { throw new Error('staged path should be used'); },
+        async generateTask(input) {
+          input.onTaskCreated?.('task-survive-restart');
+          return new Promise<never>(() => {});
+        }
+      };
+      const app1 = createApp({
+        catalog,
+        config: testConfig({ includeVideo: true }),
+        imageAdapter,
+        videoAdapter: firstVideoAdapter,
+        storageAdapter,
+        jobStore: store1,
+        logger: testLogger,
+        production: false,
+        retryPolicy: fastRetryPolicy,
+        mediaRetryPolicy: fastRetryPolicy,
+        autoResume: false
+      });
+      const server1 = await new Promise<Server>((resolve) => { const s = app1.listen(0, () => resolve(s)); });
+      const addr1 = server1.address();
+      assert(addr1 && typeof addr1 === 'object');
+      const root1 = `http://127.0.0.1:${addr1.port}`;
+
+      const accepted = await (await fetch(`${root1}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(videoPayload()) })).json() as { jobId: string };
+      type RunningStatus = { status: string; recovery?: { providerTask?: { taskId: string } } };
+      let runningStatus: RunningStatus | null = null;
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        runningStatus = await (await fetch(`${root1}/api/generate/${accepted.jobId}/status`)).json() as RunningStatus;
+        if (runningStatus.recovery?.providerTask?.taskId === 'task-survive-restart') break;
+      }
+      assert.equal(runningStatus?.status, 'running');
+      assert.equal(runningStatus?.recovery?.providerTask?.taskId, 'task-survive-restart');
+      await new Promise<void>((resolve, reject) => server1.close((error) => error ? reject(error) : resolve()));
+
+      // Simulate server restart with a brand new JobStore loading from persistPath.
+      const resumedTaskIds: string[] = [];
+      const secondVideoAdapter: VideoGenerationAdapter = {
+        async generate() { throw new Error('should not create a new task on restart'); },
+        async resumeTask(taskId, modelId) {
+          resumedTaskIds.push(taskId);
+          return {
+            providerTask: { provider: 'byteplus', taskId, modelId, completedAt: new Date().toISOString() },
+            videoSource: { kind: 'url', url: 'https://provider.example/resumed.mp4' },
+            thumbnailSource: { kind: 'url', url: 'https://provider.example/resumed.jpg' },
+            durationSeconds: 5
+          };
+        },
+        async downloadVideo() {
+          return { bytes: Buffer.from('resumed-mp4'), contentType: 'video/mp4', durationSeconds: 5 };
+        },
+        async prepareThumbnail() {
+          return { bytes: Buffer.from('resumed-jpg'), contentType: 'image/jpeg' };
+        }
+      };
+      const store2 = new JobStore({ persistPath, logger: testLogger });
+      const app2 = createApp({
+        catalog,
+        config: testConfig({ includeVideo: true }),
+        imageAdapter,
+        videoAdapter: secondVideoAdapter,
+        storageAdapter,
+        jobStore: store2,
+        logger: testLogger,
+        production: false,
+        retryPolicy: fastRetryPolicy,
+        mediaRetryPolicy: fastRetryPolicy
+      });
+      const server2 = await new Promise<Server>((resolve) => { const s = app2.listen(0, () => resolve(s)); });
+      const addr2 = server2.address();
+      assert(addr2 && typeof addr2 === 'object');
+      const root2 = `http://127.0.0.1:${addr2.port}`;
+
+      type CompleteStatus = { status: string; retryable?: boolean; result?: { media?: { key: string; providerTask?: { taskId: string } } } };
+      let finalStatus: CompleteStatus | null = null;
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        finalStatus = await (await fetch(`${root2}/api/generate/${accepted.jobId}/status`)).json() as CompleteStatus;
+        if (finalStatus.status === 'complete' || finalStatus.status === 'failed') break;
+      }
+      assert.deepEqual(resumedTaskIds, ['task-survive-restart']);
+      assert.equal(finalStatus?.status, 'complete');
+      assert.equal(finalStatus?.result?.media?.providerTask?.taskId, 'task-survive-restart');
+
+      const queuedAfterRestart = await (await fetch(`${root2}/api/generate/${orphanedQueued.id}/status`)).json() as CompleteStatus;
+      assert.equal(queuedAfterRestart.status, 'failed');
+      assert.equal(queuedAfterRestart.retryable, false);
+
+      await new Promise<void>((resolve, reject) => server2.close((error) => error ? reject(error) : resolve()));
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports idempotent client-triggered POST /api/generate/:jobId/resume when server job store is empty', async () => {
+    let resumeCalls = 0;
+    const resumeVideoAdapter: VideoGenerationAdapter = {
+      async generate() { throw new Error('should not create a new task'); },
+      async resumeTask(taskId, modelId) {
+        resumeCalls += 1;
+        return {
+          providerTask: { provider: 'byteplus', taskId, modelId, completedAt: new Date().toISOString() },
+          videoSource: { kind: 'url', url: 'https://provider.example/client-resume.mp4' },
+          thumbnailSource: { kind: 'url', url: 'https://provider.example/client-resume.jpg' },
+          durationSeconds: 5
+        };
+      },
+      async downloadVideo() {
+        return { bytes: Buffer.from('mp4'), contentType: 'video/mp4', durationSeconds: 5 };
+      },
+      async prepareThumbnail() {
+        return { bytes: Buffer.from('jpg'), contentType: 'image/jpeg' };
+      }
+    };
+    const app = createApp({
+      catalog,
+      config: testConfig({ includeVideo: true }),
+      imageAdapter,
+      videoAdapter: resumeVideoAdapter,
+      storageAdapter,
+      logger: testLogger,
+      production: false,
+      retryPolicy: fastRetryPolicy,
+      mediaRetryPolicy: fastRetryPolicy
+    });
+    const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
+    const address = tempServer.address();
+    assert(address && typeof address === 'object');
+    const root = `http://127.0.0.1:${address.port}`;
+
+    const body = JSON.stringify({
+      recovery: {
+        modelId: videoModel.id,
+        generationId: 'gen_client_resume',
+        providerTask: { provider: 'byteplus', taskId: 'task-client-resume', modelId: videoModel.id }
+      }
+    });
+    const firstResume = await fetch(`${root}/api/generate/job_client_resume/resume`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    assert.equal(firstResume.status, 202);
+    const secondResume = await fetch(`${root}/api/generate/job_client_resume/resume`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    assert.equal(secondResume.status, 200);
+
+    type ResumeStatus = { status: string; result?: { media?: { providerTask?: { taskId: string } } } };
+    let status: ResumeStatus | null = null;
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      status = await (await fetch(`${root}/api/generate/job_client_resume/status`)).json() as ResumeStatus;
+      if (status.status === 'complete' || status.status === 'failed') break;
+    }
+    assert.equal(status?.status, 'complete');
+    assert.equal(status?.result?.media?.providerTask?.taskId, 'task-client-resume');
+    assert.equal(resumeCalls, 1);
+    await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
   });
 });

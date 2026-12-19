@@ -94,6 +94,12 @@ export const api = {
   cancel(jobId: string) {
     return jsonFetch<GenerateResponse>(`/api/generate/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
   },
+  resume(jobId: string, recovery?: JobRecoveryHint) {
+    return jsonFetch<GenerateResponse>(`/api/generate/${encodeURIComponent(jobId)}/resume`, {
+      method: 'POST',
+      body: JSON.stringify(recovery ? { recovery } : {})
+    });
+  },
   retry(jobId: string, recovery?: JobRecoveryHint) {
     return jsonFetch<GenerateResponse>(`/api/generate/${encodeURIComponent(jobId)}/retry`, {
       method: 'POST',

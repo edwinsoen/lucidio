@@ -21,6 +21,13 @@ export interface GeminiConfig {
   apiKeyEnv: string;
 }
 
+export interface OpenRouterConfig {
+  baseUrl: string;
+  apiKeyEnv: string;
+  siteUrl?: string;
+  appName?: string;
+}
+
 export interface BytePlusTosConfig {
   endpoint: string;
   region: string;
@@ -33,7 +40,11 @@ export interface BytePlusTosConfig {
 }
 
 export interface ProviderConfig {
-  providers: { byteplus?: { modelArk: BytePlusModelArkConfig }; gemini?: GeminiConfig };
+  providers: {
+    byteplus?: { modelArk: BytePlusModelArkConfig };
+    gemini?: GeminiConfig;
+    openrouter?: OpenRouterConfig;
+  };
   storage: { provider: 'byteplus-tos'; byteplusTos: BytePlusTosConfig };
 }
 
@@ -74,6 +85,16 @@ export function geminiConfigOrThrow(config: ProviderConfig): GeminiConfig {
   return gemini;
 }
 
+export function hasConfiguredOpenRouterProvider(config: ProviderConfig): boolean {
+  return Boolean(config.providers.openrouter);
+}
+
+export function openRouterConfigOrThrow(config: ProviderConfig): OpenRouterConfig {
+  const openrouter = config.providers.openrouter;
+  if (!openrouter) throw new ProviderConfigError('Missing OpenRouter provider config', 'Configure providers.openrouter.baseUrl and apiKeyEnv in server/provider-config.local.yaml.');
+  return openrouter;
+}
+
 export function hasConfiguredEndpointMapping(config: ProviderConfig, modelId: string): boolean {
   const endpointId = config.providers.byteplus?.modelArk.modelEndpointIds[modelId];
   return Boolean(endpointId && !isPlaceholder(endpointId));
@@ -89,12 +110,22 @@ export function endpointIdForModel(config: ProviderConfig, modelId: string): str
 
 /** True when the provider backing this model is configured and, for BytePlus, its endpoint id is mapped. */
 export function hasConfiguredModel(config: ProviderConfig, model: Pick<ModelCatalogEntry, 'id' | 'provider'>): boolean {
-  return model.provider === 'gemini' ? hasConfiguredGeminiProvider(config) : hasConfiguredEndpointMapping(config, model.id);
+  switch (model.provider) {
+    case 'gemini': return hasConfiguredGeminiProvider(config);
+    case 'openrouter': return hasConfiguredOpenRouterProvider(config);
+    case 'byteplus': return hasConfiguredEndpointMapping(config, model.id);
+  }
 }
 
-/** Resolve the provider-specific model reference sent to the API: the Gemini model id, or the mapped BytePlus endpoint id. */
+/** Resolve the provider-specific model reference sent to the API: direct model id for Gemini/OpenRouter, or mapped BytePlus endpoint id. */
 export function endpointRefForModel(config: ProviderConfig, model: Pick<ModelCatalogEntry, 'id' | 'provider'>): string {
-  return model.provider === 'gemini' ? model.id : endpointIdForModel(config, model.id);
+  switch (model.provider) {
+    case 'gemini':
+    case 'openrouter':
+      return model.id;
+    case 'byteplus':
+      return endpointIdForModel(config, model.id);
+  }
 }
 
 
@@ -103,14 +134,15 @@ function validateProviderConfig(value: unknown): ProviderConfig {
   const providers = asRecord(root.providers, 'providers');
   const byteplus = providers.byteplus === undefined ? undefined : validateBytePlusProvider(asRecord(providers.byteplus, 'providers.byteplus'));
   const gemini = providers.gemini === undefined ? undefined : validateGeminiProvider(asRecord(providers.gemini, 'providers.gemini'));
-  if (!byteplus && !gemini) throw new ProviderConfigError('Invalid provider config', 'providers must configure at least one of byteplus or gemini');
+  const openrouter = providers.openrouter === undefined ? undefined : validateOpenRouterProvider(asRecord(providers.openrouter, 'providers.openrouter'));
+  if (!byteplus && !gemini && !openrouter) throw new ProviderConfigError('Invalid provider config', 'providers must configure at least one of byteplus, gemini, or openrouter');
   const storage = asRecord(root.storage, 'storage');
   const provider = stringValue(storage.provider, 'storage.provider');
   if (provider !== 'byteplus-tos') throw new ProviderConfigError('Invalid provider config', 'storage.provider must be byteplus-tos');
   const tos = asRecord(storage.byteplusTos, 'storage.byteplusTos');
 
   return {
-    providers: stripUndefined({ byteplus, gemini }),
+    providers: stripUndefined({ byteplus, gemini, openrouter }),
     storage: {
       provider: 'byteplus-tos',
       byteplusTos: {
@@ -144,6 +176,15 @@ function validateGeminiProvider(gemini: Record<string, unknown>): GeminiConfig {
     baseUrl: trimTrailingSlash(stringValue(gemini.baseUrl, 'providers.gemini.baseUrl')),
     apiKeyEnv: stringValue(gemini.apiKeyEnv, 'providers.gemini.apiKeyEnv')
   };
+}
+
+function validateOpenRouterProvider(openrouter: Record<string, unknown>): OpenRouterConfig {
+  return stripUndefined({
+    baseUrl: trimTrailingSlash(stringValue(openrouter.baseUrl, 'providers.openrouter.baseUrl')),
+    apiKeyEnv: stringValue(openrouter.apiKeyEnv, 'providers.openrouter.apiKeyEnv'),
+    siteUrl: optionalString(openrouter.siteUrl, 'providers.openrouter.siteUrl'),
+    appName: optionalString(openrouter.appName, 'providers.openrouter.appName')
+  });
 }
 
 function stripUndefined<T extends object>(record: T): T {

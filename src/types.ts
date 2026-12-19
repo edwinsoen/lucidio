@@ -36,14 +36,15 @@ export interface ModelCapabilities {
   responseFormats?: string[];
   videoFormat?: string;
   maxReferenceImages?: number;
+  maxReferenceVideos?: number;
   maxOutputImages?: number;
   audio?: boolean;
   draft?: boolean;
   serviceTiers?: string[];
 }
 
-export type ModelProvider = 'byteplus' | 'gemini';
-export type ModelFamily = 'seedream' | 'seedance' | 'nano-banana' | 'veo' | 'omni-flash';
+export type ModelProvider = 'byteplus' | 'gemini' | 'openrouter';
+export type ModelFamily = string;
 
 export interface ModelCatalogEntry {
   id: string;
@@ -137,7 +138,7 @@ export interface StoredMediaAsset {
 }
 
 export interface GenerationProviderTask {
-  provider: 'byteplus' | 'gemini';
+  provider: ModelProvider;
   taskId: string;
   modelId: string;
   completedAt?: string;

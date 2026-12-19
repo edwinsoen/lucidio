@@ -1,6 +1,6 @@
 import type { GeminiConfig } from '../providerConfig.js';
 import type { CatalogValue } from '../modelCatalog.js';
-import { DEFAULT_POLL_RETRY_POLICY, isTransientError, withRetry } from '../retry.js';
+import { DEFAULT_CONNECT_RETRY_POLICY, DEFAULT_POLL_RETRY_POLICY, isPreConnectError, isTransientError, withRetry } from '../retry.js';
 import { normalizeProviderUsage } from './usage.js';
 import type { ImageGenerationAdapter, ImageGenerationInput, ImageGenerationResult } from './imageAdapter.js';
 import { asRecord, fetchInlineData, geminiAuthHeaders, geminiFetch, parseJson, safeNetworkError, safeProviderError, stringField } from './geminiShared.js';
@@ -40,11 +40,18 @@ export class GeminiImageAdapter implements ImageGenerationAdapter {
 
     let response: Response;
     try {
-      response = await geminiFetch(this.fetchImpl, `${this.config.baseUrl}/v1beta/interactions`, {
-        method: 'POST',
-        headers: geminiAuthHeaders(this.config),
-        body: JSON.stringify(body)
-      }, 'Gemini image request timed out.');
+      response = await withRetry(
+        () => geminiFetch(this.fetchImpl, `${this.config.baseUrl}/v1beta/interactions`, {
+          method: 'POST',
+          headers: geminiAuthHeaders(this.config),
+          body: JSON.stringify(body)
+        }, 'Gemini image request timed out.', input.signal),
+        {
+          policy: DEFAULT_CONNECT_RETRY_POLICY,
+          signal: input.signal,
+          isRetryable: (error) => isPreConnectError(error, input.signal)
+        }
+      );
     } catch (error) {
       throw new Error(`Gemini image request failed before HTTP response: ${safeNetworkError(error)}. Check providers.gemini.baseUrl and network access.`, { cause: error });
     }

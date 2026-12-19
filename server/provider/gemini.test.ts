@@ -181,6 +181,39 @@ describe('GeminiVeoAdapter (predictLongRunning)', () => {
     assert.equal(thumbAttempts, 2);
     assert.deepEqual(result.video.bytes, mp4);
   });
+
+  it('resumes polling an existing Veo operation via resumeTask without creating a new operation', async () => {
+    let creates = 0;
+    let polls = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.endsWith(':predictLongRunning') && method === 'POST') {
+        creates += 1;
+        return jsonResponse({ name: 'operations/should-not-create' });
+      }
+      if (url.endsWith('/v1beta/operations/veo-existing') && method === 'GET') {
+        polls += 1;
+        if (polls < 2) return jsonResponse({ name: 'operations/veo-existing', done: false });
+        return jsonResponse({ name: 'operations/veo-existing', done: true, response: { generatedSamples: [{ video: { uri: 'https://gen.example/veo-existing.mp4', durationSeconds: 8 } }] } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const fastPolicy = { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 5, jitter: 0 };
+    const adapter = new GeminiVeoAdapter(geminiConfig, fetchImpl, {
+      pollIntervalMs: 1,
+      pollTimeoutMs: 500,
+      extractThumbnail: stubThumbnail,
+      retryPolicy: fastPolicy,
+      pollRetryPolicy: fastPolicy
+    });
+    const completed = await adapter.resumeTask('operations/veo-existing', 'veo-3.1-generate-preview');
+    assert.equal(creates, 0);
+    assert.equal(polls, 2);
+    assert.equal(completed.providerTask.taskId, 'operations/veo-existing');
+    assert.equal(completed.videoSource.kind, 'url');
+    assert.equal(completed.videoSource.kind === 'url' ? completed.videoSource.url : '', 'https://gen.example/veo-existing.mp4');
+  });
 });
 
 describe('GeminiOmniFlashAdapter (Interactions API)', () => {

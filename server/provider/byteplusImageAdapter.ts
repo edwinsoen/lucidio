@@ -1,7 +1,9 @@
 import { getConfiguredSecret, type BytePlusModelArkConfig } from '../providerConfig.js';
 import {
+  DEFAULT_CONNECT_RETRY_POLICY,
   DEFAULT_POST_GEN_RETRY_POLICY,
   HttpStatusError,
+  isPreConnectError,
   isRetryablePostGenError,
   parseRetryAfterMs,
   withRetry,
@@ -19,11 +21,13 @@ interface BytePlusImageResponse {
 interface BytePlusImageAdapterOptions {
   fetchTimeoutMs?: number;
   retryPolicy?: RetryPolicy;
+  connectRetryPolicy?: RetryPolicy;
 }
 
 const DEFAULTS: Required<BytePlusImageAdapterOptions> = {
   fetchTimeoutMs: 2 * 60_000,
-  retryPolicy: DEFAULT_POST_GEN_RETRY_POLICY
+  retryPolicy: DEFAULT_POST_GEN_RETRY_POLICY,
+  connectRetryPolicy: DEFAULT_CONNECT_RETRY_POLICY
 };
 
 export class BytePlusImageAdapter implements ImageGenerationAdapter {
@@ -61,14 +65,21 @@ export class BytePlusImageAdapter implements ImageGenerationAdapter {
 
     let response: Response;
     try {
-      response = await this.fetchWithTimeout(`${this.config.baseUrl}/api/v3/images/generations`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${getConfiguredSecret(this.config.apiKeyEnv, 'BytePlus ModelArk API key')}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(body)
-      }, 'BytePlus image generation timed out.', input.signal);
+      response = await withRetry(
+        () => this.fetchWithTimeout(`${this.config.baseUrl}/api/v3/images/generations`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${getConfiguredSecret(this.config.apiKeyEnv, 'BytePlus ModelArk API key')}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(body)
+        }, 'BytePlus image generation timed out.', input.signal),
+        {
+          policy: this.options.connectRetryPolicy,
+          signal: input.signal,
+          isRetryable: (error) => isPreConnectError(error, input.signal)
+        }
+      );
     } catch (error) {
       throw new Error(`BytePlus ModelArk request failed before HTTP response: ${safeNetworkError(error)}. Check providers.byteplus.modelArk.baseUrl, endpoint region, and network access.`, { cause: error });
     }

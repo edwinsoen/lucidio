@@ -1,4 +1,4 @@
-import type { CatalogValue, ModelCatalogEntry } from '../modelCatalog.js';
+import type { CatalogValue, ModelCatalogEntry, ModelProvider } from '../modelCatalog.js';
 import type { GenerationMediaKind, GenerationProviderTask, GenerationUsage, VideoReferenceIntent } from '../contracts.js';
 
 export class VideoProviderError extends Error {
@@ -14,7 +14,7 @@ export interface VideoReferenceInput {
   url: string;
   contentType: string;
   kind: GenerationMediaKind;
-  providerTask?: { provider: 'byteplus' | 'gemini'; taskId: string; modelId: string };
+  providerTask?: { provider: ModelProvider; taskId: string; modelId: string };
 }
 
 export interface VideoGenerationInput {
@@ -49,6 +49,7 @@ export interface CompletedVideoTask {
 export interface VideoGenerationAdapter {
   generate(input: VideoGenerationInput): Promise<VideoGenerationResult>;
   generateTask?(input: VideoGenerationInput): Promise<CompletedVideoTask>;
+  resumeTask?(taskId: string, modelId: string, signal?: AbortSignal): Promise<CompletedVideoTask>;
   refreshCompletedTask?(taskId: string, modelId: string, signal?: AbortSignal): Promise<CompletedVideoTask>;
   downloadVideo?(task: CompletedVideoTask, signal?: AbortSignal): Promise<{ bytes: Buffer; contentType: 'video/mp4'; durationSeconds?: number }>;
   prepareThumbnail?(task: CompletedVideoTask, videoBytes: Buffer | undefined, signal?: AbortSignal): Promise<{ bytes: Buffer; contentType: 'image/jpeg' | 'image/png' | 'image/webp'; width?: number; height?: number }>;

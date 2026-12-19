@@ -36,11 +36,33 @@ export function defaultReferenceIntent(model: ModelCatalogEntry | null, generati
   return referenceIntentOptions(model, generation)[0] ?? null;
 }
 
-export function validateVideoReferenceCombination(intents: VideoReferenceIntent[]): string | null {
+export function resolveReferenceIntent(
+  model: ModelCatalogEntry | null,
+  generation: Generation,
+  storedIntent?: VideoReferenceIntent | null
+): VideoReferenceIntent | null {
+  const options = referenceIntentOptions(model, generation);
+  if (storedIntent && options.includes(storedIntent)) return storedIntent;
+  return options[0] ?? null;
+}
+
+export interface VideoReferenceValidationContext {
+  task?: unknown;
+  maxReferenceImages?: number;
+  maxReferenceVideos?: number;
+  modelName?: string;
+}
+
+export function validateVideoReferenceCombination(
+  intents: VideoReferenceIntent[],
+  context: VideoReferenceValidationContext = {}
+): string | null {
   const firstFrameCount = intents.filter((intent) => intent === 'first_frame').length;
   const lastFrameCount = intents.filter((intent) => intent === 'last_frame').length;
+  const imageReferenceCount = intents.filter((intent) => intent === 'image_reference').length;
+  const sourceVideoCount = intents.filter((intent) => intent === 'source_video').length;
   const hasFrameIntent = firstFrameCount > 0 || lastFrameCount > 0;
-  const hasNonFrameIntent = intents.some((intent) => intent === 'image_reference' || intent === 'source_video');
+  const hasNonFrameIntent = imageReferenceCount > 0 || sourceVideoCount > 0;
 
   if (firstFrameCount > 1 || lastFrameCount > 1) {
     return 'Select at most one First frame and one Last frame reference.';
@@ -50,6 +72,15 @@ export function validateVideoReferenceCombination(intents: VideoReferenceIntent[
   }
   if (hasFrameIntent && hasNonFrameIntent) {
     return 'First/Last frame references cannot be combined with Image reference or Source video.';
+  }
+  if (context.maxReferenceImages !== undefined && imageReferenceCount > context.maxReferenceImages) {
+    return `${context.modelName ?? 'This model'} supports at most ${context.maxReferenceImages} Image reference(s).`;
+  }
+  if (context.maxReferenceVideos !== undefined && sourceVideoCount > context.maxReferenceVideos) {
+    return `${context.modelName ?? 'This model'} supports at most ${context.maxReferenceVideos} Source video reference(s).`;
+  }
+  if ((context.task === 'edit' || context.task === 'extend') && sourceVideoCount !== 1) {
+    return `Task "${context.task}" requires exactly one Source video reference.`;
   }
   return null;
 }

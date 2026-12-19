@@ -1,4 +1,4 @@
-import type { CatalogValue } from './modelCatalog.js';
+import type { CatalogValue, ModelProvider } from './modelCatalog.js';
 
 export type GenerationJobStatus = 'queued' | 'running' | 'uploading' | 'complete' | 'failed' | 'cancelled';
 export type PostGenerationStage =
@@ -34,7 +34,7 @@ export interface StoredMediaAsset {
 }
 
 export interface GenerationProviderTask {
-  provider: 'byteplus' | 'gemini';
+  provider: ModelProvider;
   taskId: string;
   modelId: string;
   completedAt?: string;

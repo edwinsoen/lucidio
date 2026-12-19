@@ -5,6 +5,8 @@ export type ParamPatch = Record<string, CatalogValue | undefined>;
 
 const DEFAULT_RATIOS = ['16:9', '9:16', '1:1', '4:3', '21:9'];
 const ADVANCED_PARAM_NAMES = [
+  'task',
+  'quality',
   'service_tier',
   'watermark',
   'frames',
@@ -69,6 +71,10 @@ export function supportsCamera(model: ModelCatalogEntry | null): boolean {
 
 export function supportsAudio(model: ModelCatalogEntry | null): boolean {
   return Boolean(model?.capabilities.audio || hasParameter(model, 'generate_audio'));
+}
+
+export function supportsAudioToggle(model: ModelCatalogEntry | null): boolean {
+  return hasParameter(model, 'generate_audio');
 }
 
 export function supportsLocalReferenceUpload(model: ModelCatalogEntry | null | undefined): boolean {
@@ -163,8 +169,13 @@ export function normalizeControls(catalog: ModelCatalog | null, ctl: GenerationC
     if (!fps.includes(next.fps)) next.fps = fps[0] ?? 24;
     if (supportsCamera(model)) next.camera = changedModel ? true : next.camera;
     else next.camera = false;
-    if (supportsAudio(model)) next.audio = changedModel ? (typeof audioDefault === 'boolean' ? audioDefault : true) : next.audio;
-    else next.audio = false;
+    if (supportsAudio(model)) {
+      next.audio = supportsAudioToggle(model)
+        ? (changedModel ? (typeof audioDefault === 'boolean' ? audioDefault : true) : next.audio)
+        : true;
+    } else {
+      next.audio = false;
+    }
   } else {
     next.camera = false;
     next.audio = false;

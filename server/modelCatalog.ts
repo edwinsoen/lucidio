@@ -45,17 +45,18 @@ export interface ModelCapabilities {
   responseFormats?: string[];
   videoFormat?: string;
   maxReferenceImages?: number;
+  maxReferenceVideos?: number;
   maxOutputImages?: number;
   audio?: boolean;
   draft?: boolean;
   serviceTiers?: string[];
 }
 
-export type ModelProvider = 'byteplus' | 'gemini';
-export type ModelFamily = 'seedream' | 'seedance' | 'nano-banana' | 'veo' | 'omni-flash';
+export type ModelProvider = 'byteplus' | 'gemini' | 'openrouter';
+export type ModelFamily = string;
 
-const MODEL_PROVIDERS = new Set<ModelProvider>(['byteplus', 'gemini']);
-const MODEL_FAMILIES = new Set<ModelFamily>(['seedream', 'seedance', 'nano-banana', 'veo', 'omni-flash']);
+const MODEL_PROVIDERS = new Set<ModelProvider>(['byteplus', 'gemini', 'openrouter']);
+const MODEL_FAMILY_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 export interface ModelCatalogEntry {
   id: string;
@@ -140,7 +141,7 @@ function validateModel(value: unknown, label: string): ModelCatalogEntry {
   const provider = model.provider === undefined ? 'byteplus' : requiredString(model, `${label}.provider`);
   if (!MODEL_PROVIDERS.has(provider as ModelProvider)) throw new CatalogError('Invalid model catalog', `${label}.provider must be one of ${[...MODEL_PROVIDERS].join(', ')}`);
   const family = requiredString(model, `${label}.family`);
-  if (!MODEL_FAMILIES.has(family as ModelFamily)) throw new CatalogError('Invalid model catalog', `${label}.family must be one of ${[...MODEL_FAMILIES].join(', ')}`);
+  if (!MODEL_FAMILY_PATTERN.test(family)) throw new CatalogError('Invalid model catalog', `${label}.family must be a lowercase kebab-case slug`);
   const modality = requiredString(model, `${label}.modality`);
   if (modality !== 'image' && modality !== 'video') throw new CatalogError('Invalid model catalog', `${label}.modality must be image or video`);
 
@@ -174,6 +175,7 @@ function validateCapabilities(value: Record<string, unknown>, label: string): Mo
     responseFormats: optionalStringArray(value, 'responseFormats'),
     videoFormat: optionalString(value, 'videoFormat'),
     maxReferenceImages: optionalNumber(value, 'maxReferenceImages'),
+    maxReferenceVideos: optionalNumber(value, 'maxReferenceVideos'),
     maxOutputImages: optionalNumber(value, 'maxOutputImages'),
     audio: optionalBoolean(value, 'audio'),
     draft: optionalBoolean(value, 'draft'),

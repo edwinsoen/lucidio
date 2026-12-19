@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { ClientHttpError, computeClientBackoffMs, isTransientClientError, withClientRetry, type ClientRetryPolicy } from './retry';
+import { reconnectBackoffMs } from '../app/useGenerationJobs';
 
 const policy: ClientRetryPolicy = {
   maxAttempts: 4,
@@ -53,5 +54,13 @@ describe('client retry utility', () => {
     assert.equal(attempts, 1);
     assert.equal(isTransientClientError(new ClientHttpError('Too many requests', 429)), true);
     assert.equal(isTransientClientError(new ClientHttpError('Not found', 404)), false);
+  });
+
+  it('caps SSE reconnect backoff at 5 seconds during server restarts', () => {
+    assert.equal(reconnectBackoffMs(0), 1_000);
+    assert.equal(reconnectBackoffMs(1), 2_000);
+    assert.equal(reconnectBackoffMs(2), 4_000);
+    assert.equal(reconnectBackoffMs(3), 5_000);
+    assert.equal(reconnectBackoffMs(10), 5_000);
   });
 });

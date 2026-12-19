@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { AppState, ModelCatalog } from '../types';
 import { api } from '../lib/api';
 import { buildDefaultState, MODEL_CATALOG_TTL_MS, normalizeStoredState } from '../lib/data';
@@ -79,11 +79,42 @@ export function useStudioBootstrap({
     };
   }, [dispatchStudio, dispatchUi]);
 
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const saveTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     if (!hydrated) return;
-    const id = window.setTimeout(() => { void saveState(state); }, 180);
-    return () => window.clearTimeout(id);
+    const id = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void saveState(state);
+    }, 180);
+    saveTimerRef.current = id;
+    return () => {
+      window.clearTimeout(id);
+      if (saveTimerRef.current === id) saveTimerRef.current = null;
+    };
   }, [state, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const flushState = () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      void saveState(stateRef.current);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushState();
+    };
+    window.addEventListener('pagehide', flushState);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushState);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [hydrated]);
 
   return modelCatalog;
 }

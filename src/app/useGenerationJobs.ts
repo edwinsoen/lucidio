@@ -12,8 +12,15 @@ import { nextSequence, queuedGenerationFromControls, type StudioAction } from '.
 import type { GenerationEntry } from '../state/studioSelectors';
 import type { UiAction } from '../state/uiReducer';
 
+const RECONNECT_BASE_MS = 1_000;
+const RECONNECT_MAX_MS = 5_000;
+
 function failureLabel(mode: 'image' | 'video' | undefined): string {
   return `Failed to generate ${mode ?? 'image'}`;
+}
+
+export function reconnectBackoffMs(attempt: number): number {
+  return Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(2, Math.max(0, Math.min(attempt, 3))));
 }
 
 export function useGenerationJobs({
@@ -31,28 +38,53 @@ export function useGenerationJobs({
   dispatchStudio: React.Dispatch<StudioAction>;
   dispatchUi: React.Dispatch<UiAction>;
 }) {
+  const genIndexRef = useRef(genIndex);
+  genIndexRef.current = genIndex;
+
   const resumedJobs = useRef(new Set<string>());
+  const seenInIndex = useRef(new Set<string>());
   const retryingGenerationIds = useRef(new Set<string>());
   const statusStreams = useRef(new Map<string, EventSource>());
-  const streamErrorNotified = useRef(new Set<string>());
+  const reconnectTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const reconnectAttempts = useRef(new Map<string, number>());
   const notifiedJobs = useRef(new Set<string>());
   const jobNotificationMeta = useRef(new Map<string, { generationId: string; mode: 'image' | 'video'; modelId: string; prompt: string }>());
   const notificationPermissionRequest = useRef<ReturnType<typeof requestGenerationNotificationPermission> | null>(null);
   const lastSequence = useRef(0);
+  const unmountedRef = useRef(false);
+
+  const cleanupJobWatch = useCallback((jobId: string) => {
+    const source = statusStreams.current.get(jobId);
+    if (source) {
+      source.close();
+      statusStreams.current.delete(jobId);
+    }
+    const timer = reconnectTimers.current.get(jobId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      reconnectTimers.current.delete(jobId);
+    }
+    reconnectAttempts.current.delete(jobId);
+  }, []);
 
   const applyStatus = useCallback((jobId: string, generationId: string, status: GenerateStatusResponse) => {
+    const existing = genIndexRef.current.get(generationId)?.generation;
+    const preserveRecovery = status.status === 'queued'
+      || status.status === 'running'
+      || status.status === 'uploading'
+      || (status.status === 'failed' && Boolean(status.retryable));
     const patch: Partial<Generation> = {
       status: status.status,
       progress: status.progress,
       error: status.error,
       retryable: status.status === 'failed' ? Boolean(status.retryable) : undefined,
       failedStage: status.status === 'failed' ? status.failedStage : undefined,
-      recovery: status.status === 'failed' && status.retryable ? status.recovery : undefined
+      recovery: preserveRecovery ? (status.recovery ?? existing?.recovery) : undefined
     };
     if (status.result?.media) patch.media = status.result.media;
     dispatchStudio({ type: 'patch-generation', generationId, patch });
     if (status.status === 'failed') {
-      dispatchUi({ type: 'api-status', apiStatus: status.error || status.progress?.label || failureLabel(jobNotificationMeta.current.get(jobId)?.mode) });
+      dispatchUi({ type: 'api-status', apiStatus: status.error || status.progress?.label || failureLabel(jobNotificationMeta.current.get(jobId)?.mode ?? existing?.type) });
     }
     if (status.status === 'complete' && !notifiedJobs.current.has(jobId)) {
       notifiedJobs.current.add(jobId);
@@ -78,75 +110,179 @@ export function useGenerationJobs({
     return status.status === 'complete' || status.status === 'failed' || status.status === 'cancelled';
   }, [dispatchStudio, dispatchUi]);
 
+  const markInterruptedFailure = useCallback((jobId: string, generationId: string, message: string) => {
+    cleanupJobWatch(jobId);
+    resumedJobs.current.add(jobId);
+    jobNotificationMeta.current.delete(jobId);
+    dispatchStudio({
+      type: 'patch-generation',
+      generationId,
+      patch: {
+        status: 'failed',
+        error: message,
+        retryable: false,
+        failedStage: undefined,
+        recovery: undefined
+      }
+    });
+    dispatchUi({ type: 'api-status', apiStatus: message });
+  }, [cleanupJobWatch, dispatchStudio, dispatchUi]);
+
   const subscribeJob = useCallback((jobId: string, generationId: string) => {
-    if (statusStreams.current.has(jobId)) return;
-    if (typeof EventSource === 'undefined') {
-      void api.status(jobId).then((status) => {
-        if (applyStatus(jobId, generationId, status)) jobNotificationMeta.current.delete(jobId);
-      }).catch(() => {
-        const label = failureLabel(jobNotificationMeta.current.get(jobId)?.mode);
-        dispatchStudio({ type: 'patch-generation', generationId, patch: { status: 'failed', error: label } });
-        dispatchUi({ type: 'api-status', apiStatus: label });
+    if (unmountedRef.current || statusStreams.current.has(jobId)) return;
+
+    const existingTimer = reconnectTimers.current.get(jobId);
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer);
+      reconnectTimers.current.delete(jobId);
+    }
+
+    const scheduleReconnect = () => {
+      if (unmountedRef.current || reconnectTimers.current.has(jobId) || statusStreams.current.has(jobId)) return;
+      if (seenInIndex.current.has(jobId) && !genIndexRef.current.has(generationId)) {
+        cleanupJobWatch(jobId);
+        jobNotificationMeta.current.delete(jobId);
+        return;
+      }
+      const attempt = reconnectAttempts.current.get(jobId) ?? 0;
+      reconnectAttempts.current.set(jobId, attempt + 1);
+      const delay = reconnectBackoffMs(attempt);
+      const timer = setTimeout(() => {
+        reconnectTimers.current.delete(jobId);
+        void pollAndReconnect();
+      }, delay);
+      reconnectTimers.current.set(jobId, timer);
+    };
+
+    const pollAndReconnect = async () => {
+      if (unmountedRef.current) return;
+      if (seenInIndex.current.has(jobId) && !genIndexRef.current.has(generationId)) {
+        cleanupJobWatch(jobId);
+        jobNotificationMeta.current.delete(jobId);
+        return;
+      }
+      try {
+        const status = await api.status(jobId);
+        if (unmountedRef.current) return;
+        reconnectAttempts.current.delete(jobId);
+        const terminal = applyStatus(jobId, generationId, status);
+        if (terminal) {
+          cleanupJobWatch(jobId);
+          resumedJobs.current.add(jobId);
+          jobNotificationMeta.current.delete(jobId);
+          return;
+        }
+        if (typeof EventSource !== 'undefined') openEventSource();
+        else scheduleReconnect();
+      } catch (error) {
+        if (unmountedRef.current) return;
+        if (error instanceof ClientHttpError && error.status === 404) {
+          const recovery = genIndexRef.current.get(generationId)?.generation.recovery;
+          if (recovery?.providerTask) {
+            try {
+              await api.resume(jobId, recovery);
+              if (unmountedRef.current) return;
+              reconnectAttempts.current.delete(jobId);
+              if (typeof EventSource !== 'undefined') openEventSource();
+              else scheduleReconnect();
+              return;
+            } catch (resumeError) {
+              if (unmountedRef.current) return;
+              if (resumeError instanceof ClientHttpError && (resumeError.status === 400 || resumeError.status === 404 || resumeError.status === 410)) {
+                markInterruptedFailure(jobId, generationId, 'Generation was interrupted by a server restart.');
+                return;
+              }
+              scheduleReconnect();
+              return;
+            }
+          }
+          markInterruptedFailure(jobId, generationId, 'Generation was interrupted by a server restart.');
+          return;
+        }
+        // Server is still restarting or transiently unreachable — keep retrying until it returns.
+        scheduleReconnect();
+      }
+    };
+
+    const openEventSource = () => {
+      if (unmountedRef.current || statusStreams.current.has(jobId)) return;
+      const source = new EventSource(api.eventsUrl(jobId));
+      statusStreams.current.set(jobId, source);
+      source.addEventListener('status', (event) => {
+        try {
+          const payload = JSON.parse(event.data) as GenerateStatusResponse | { ok?: false; error?: string; details?: string };
+          if (payload.ok === false) {
+            source.close();
+            statusStreams.current.delete(jobId);
+            // Server does not recognize this job (e.g. restarted without disk state):
+            // attempt recovery via /resume before failing.
+            void pollAndReconnect();
+            return;
+          }
+          reconnectAttempts.current.delete(jobId);
+          const terminal = applyStatus(jobId, generationId, payload as GenerateStatusResponse);
+          if (terminal) {
+            cleanupJobWatch(jobId);
+            resumedJobs.current.add(jobId);
+            jobNotificationMeta.current.delete(jobId);
+          }
+        } catch {
+          source.close();
+          statusStreams.current.delete(jobId);
+          scheduleReconnect();
+        }
       });
+      source.onerror = () => {
+        // Close immediately and drive reconnection with backoff + /status polling,
+        // because browsers permanently close EventSource on HTTP 500/502 (e.g. during server restart).
+        source.close();
+        if (statusStreams.current.get(jobId) === source) statusStreams.current.delete(jobId);
+        scheduleReconnect();
+      };
+    };
+
+    if (typeof EventSource === 'undefined') {
+      void pollAndReconnect();
       return;
     }
 
-    const source = new EventSource(api.eventsUrl(jobId));
-    statusStreams.current.set(jobId, source);
-    source.addEventListener('status', (event) => {
-      try {
-        streamErrorNotified.current.delete(jobId);
-        const payload = JSON.parse(event.data) as GenerateStatusResponse | { ok?: false; error?: string; details?: string };
-        if (payload.ok === false) {
-          source.close();
-          statusStreams.current.delete(jobId);
-          const label = failureLabel(jobNotificationMeta.current.get(jobId)?.mode);
-          dispatchStudio({ type: 'patch-generation', generationId, patch: { status: 'failed', error: label } });
-          dispatchUi({ type: 'api-status', apiStatus: label });
-          return;
-        }
-        const terminal = applyStatus(jobId, generationId, payload as GenerateStatusResponse);
-        if (terminal) {
-          resumedJobs.current.add(jobId);
-          source.close();
-          statusStreams.current.delete(jobId);
-          jobNotificationMeta.current.delete(jobId);
-        }
-      } catch {
-        source.close();
-        statusStreams.current.delete(jobId);
-        const mode = jobNotificationMeta.current.get(jobId)?.mode;
-        jobNotificationMeta.current.delete(jobId);
-        dispatchStudio({
-          type: 'patch-generation',
-          generationId,
-          patch: { status: 'failed', error: failureLabel(mode) }
-        });
-        dispatchUi({ type: 'api-status', apiStatus: failureLabel(mode) });
-      }
-    });
-    source.onerror = () => {
-      if (streamErrorNotified.current.has(jobId)) return;
-      streamErrorNotified.current.add(jobId);
-    };
-  }, [applyStatus, dispatchStudio, dispatchUi]);
+    openEventSource();
+  }, [applyStatus, cleanupJobWatch, markInterruptedFailure]);
 
   useEffect(() => {
     if (!hydrated) return;
+    const activeJobIds = new Set<string>();
     for (const { generation } of genIndex.values()) {
-      if (generation.jobId && (generation.status === 'queued' || generation.status === 'running' || generation.status === 'uploading') && !resumedJobs.current.has(generation.jobId)) {
-        resumedJobs.current.add(generation.jobId);
-        jobNotificationMeta.current.set(generation.jobId, { generationId: generation.id, mode: generation.type, modelId: generation.modelId, prompt: generation.prompt });
-        subscribeJob(generation.jobId, generation.id);
+      if (generation.jobId && (generation.status === 'queued' || generation.status === 'running' || generation.status === 'uploading')) {
+        activeJobIds.add(generation.jobId);
+        seenInIndex.current.add(generation.jobId);
+        if (!resumedJobs.current.has(generation.jobId)) {
+          resumedJobs.current.add(generation.jobId);
+          jobNotificationMeta.current.set(generation.jobId, { generationId: generation.id, mode: generation.type, modelId: generation.modelId, prompt: generation.prompt });
+          subscribeJob(generation.jobId, generation.id);
+        }
       }
     }
-  }, [hydrated, genIndex, subscribeJob]);
+    // Clean up watches for generations that were deleted while in progress.
+    for (const watchedJobId of [...statusStreams.current.keys(), ...reconnectTimers.current.keys()]) {
+      if (seenInIndex.current.has(watchedJobId) && !activeJobIds.has(watchedJobId)) {
+        cleanupJobWatch(watchedJobId);
+        jobNotificationMeta.current.delete(watchedJobId);
+      }
+    }
+  }, [hydrated, genIndex, subscribeJob, cleanupJobWatch]);
 
-  useEffect(() => () => {
-    for (const source of statusStreams.current.values()) source.close();
-    statusStreams.current.clear();
-    streamErrorNotified.current.clear();
-    jobNotificationMeta.current.clear();
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      for (const source of statusStreams.current.values()) source.close();
+      statusStreams.current.clear();
+      for (const timer of reconnectTimers.current.values()) clearTimeout(timer);
+      reconnectTimers.current.clear();
+      reconnectAttempts.current.clear();
+      jobNotificationMeta.current.clear();
+    };
   }, []);
 
   const generate = useCallback(async (): Promise<boolean> => {
@@ -234,11 +370,7 @@ export function useGenerationJobs({
     try {
       const response = await api.retry(generation.jobId, generation.recovery);
       const nextJobId = response.jobId || generation.jobId;
-      const existingStream = statusStreams.current.get(nextJobId);
-      if (existingStream) {
-        existingStream.close();
-        statusStreams.current.delete(nextJobId);
-      }
+      cleanupJobWatch(nextJobId);
       notifiedJobs.current.delete(nextJobId);
       resumedJobs.current.add(nextJobId);
       jobNotificationMeta.current.set(nextJobId, {
@@ -274,7 +406,7 @@ export function useGenerationJobs({
     } finally {
       retryingGenerationIds.current.delete(generationId);
     }
-  }, [dispatchStudio, dispatchUi, genIndex, subscribeJob]);
+  }, [cleanupJobWatch, dispatchStudio, dispatchUi, genIndex, subscribeJob]);
 
   const toggleReference = useCallback((generationId: string) => {
     const selected = genIndex.get(generationId)?.generation;

@@ -2,9 +2,11 @@ import type { GeminiConfig } from '../providerConfig.js';
 import type { CatalogValue } from '../modelCatalog.js';
 import type { GenerationUsage } from '../contracts.js';
 import {
+  DEFAULT_CONNECT_RETRY_POLICY,
   DEFAULT_POLL_RETRY_POLICY,
   DEFAULT_POST_GEN_RETRY_POLICY,
   HttpStatusError,
+  isPreConnectError,
   isRetryablePostGenError,
   isTransientError,
   isTransientHttpStatus,
@@ -36,6 +38,7 @@ interface GeminiVeoAdapterOptions {
   extractThumbnail?: (mp4Bytes: Buffer) => Promise<VideoThumbnail>;
   retryPolicy?: RetryPolicy;
   pollRetryPolicy?: RetryPolicy;
+  connectRetryPolicy?: RetryPolicy;
 }
 
 const DEFAULTS: Required<GeminiVeoAdapterOptions> = {
@@ -44,7 +47,8 @@ const DEFAULTS: Required<GeminiVeoAdapterOptions> = {
   maxVideoBytes: 500 * 1024 * 1024,
   extractThumbnail: extractVideoThumbnail,
   retryPolicy: DEFAULT_POST_GEN_RETRY_POLICY,
-  pollRetryPolicy: DEFAULT_POLL_RETRY_POLICY
+  pollRetryPolicy: DEFAULT_POLL_RETRY_POLICY,
+  connectRetryPolicy: DEFAULT_CONNECT_RETRY_POLICY
 };
 const VEO_DURATIONS = [4, 6, 8];
 
@@ -95,6 +99,17 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
     input.onTaskCreated?.(operationName);
     const snapshot = await this.pollOperation(operationName, input.signal);
     return this.completedTaskFromSnapshot(operationName, input.model.id, snapshot);
+  }
+
+  async resumeTask(taskId: string, modelId: string, signal?: AbortSignal): Promise<CompletedVideoTask> {
+    const initial = await withRetry(() => this.retrieveOperation(taskId, signal), {
+      policy: this.options.pollRetryPolicy,
+      signal,
+      isRetryable: (error) => isTransientError(error, signal)
+    });
+    if (initial.errorMessage) throw new VideoProviderError(safeProviderErrorMessage(initial.errorMessage));
+    const finalSnapshot = initial.done ? initial : await this.pollOperation(taskId, signal);
+    return this.completedTaskFromSnapshot(taskId, modelId, finalSnapshot);
   }
 
   async refreshCompletedTask(taskId: string, modelId: string, signal?: AbortSignal): Promise<CompletedVideoTask> {
@@ -149,11 +164,18 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
     const body = { instances: [instance], parameters: buildParameters(input.params) };
     let response: Response;
     try {
-      response = await geminiFetch(this.fetchImpl, `${this.config.baseUrl}/v1beta/models/${encodeURIComponent(input.endpointId)}:predictLongRunning`, {
-        method: 'POST',
-        headers: geminiAuthHeaders(this.config),
-        body: JSON.stringify(body)
-      }, 'Veo operation create timed out.', input.signal);
+      response = await withRetry(
+        () => geminiFetch(this.fetchImpl, `${this.config.baseUrl}/v1beta/models/${encodeURIComponent(input.endpointId)}:predictLongRunning`, {
+          method: 'POST',
+          headers: geminiAuthHeaders(this.config),
+          body: JSON.stringify(body)
+        }, 'Veo operation create timed out.', input.signal),
+        {
+          policy: this.options.connectRetryPolicy,
+          signal: input.signal,
+          isRetryable: (error) => isPreConnectError(error, input.signal)
+        }
+      );
     } catch (error) {
       throw new Error(`Veo operation create failed before HTTP response: ${safeNetworkError(error)}. Check providers.gemini.baseUrl and network access.`, { cause: error });
     }

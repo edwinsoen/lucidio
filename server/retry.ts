@@ -35,6 +35,14 @@ export const DEFAULT_POLL_RETRY_POLICY: RetryPolicy = {
   jitter: 0.2
 };
 
+export const DEFAULT_CONNECT_RETRY_POLICY: RetryPolicy = {
+  maxAttempts: 4,
+  baseDelayMs: 1_000,
+  maxDelayMs: 6_000,
+  factor: 2,
+  jitter: 0.2
+};
+
 export class HttpStatusError extends Error {
   constructor(
     message: string,
@@ -105,6 +113,41 @@ export function isPermanentError(error: unknown, signal?: AbortSignal): boolean 
 export function isRetryablePostGenError(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted || !error) return false;
   return !isPermanentError(error, signal);
+}
+
+const PRE_CONNECT_ERROR_CODES = new Set([
+  'UND_ERR_CONNECT_TIMEOUT',
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'EHOSTDOWN',
+  'ETIMEDOUT'
+]);
+
+/**
+ * True only when a request failed before TCP/TLS connection establishment,
+ * meaning zero HTTP request bytes reached the remote server (safe to retry
+ * even on non-idempotent POST creation calls with zero duplicate-billing risk).
+ */
+export function isPreConnectError(error: unknown, signal?: AbortSignal, seen = new Set<unknown>()): boolean {
+  if (signal?.aborted || !error || seen.has(error)) return false;
+  seen.add(error);
+  if (isPermanentError(error, signal)) return false;
+  if (error instanceof Error) {
+    if (error.name === 'ConnectTimeoutError') return true;
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && PRE_CONNECT_ERROR_CODES.has(code)) return true;
+    const message = error.message || '';
+    if (/Connect Timeout Error|UND_ERR_CONNECT_TIMEOUT|\b(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EHOSTDOWN)\b/i.test(message)) {
+      return true;
+    }
+    if ('cause' in error && error.cause) {
+      return isPreConnectError(error.cause, signal, seen);
+    }
+  }
+  return false;
 }
 
 export function isTransientError(error: unknown, signal?: AbortSignal): boolean {

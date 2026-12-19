@@ -1,0 +1,592 @@
+import { getConfiguredSecret, type OpenRouterConfig } from '../providerConfig.js';
+import type { CatalogValue } from '../modelCatalog.js';
+import type { GenerationUsage } from '../contracts.js';
+import {
+  DEFAULT_POLL_RETRY_POLICY,
+  DEFAULT_POST_GEN_RETRY_POLICY,
+  HttpStatusError,
+  isRetryablePostGenError,
+  isTransientError,
+  isTransientHttpStatus,
+  parseRetryAfterMs,
+  withRetry,
+  type RetryPolicy
+} from '../retry.js';
+import { normalizeProviderUsage } from './usage.js';
+import {
+  VideoProviderError,
+  type CompletedVideoTask,
+  type VideoGenerationAdapter,
+  type VideoGenerationInput,
+  type VideoGenerationResult,
+  type VideoReferenceInput
+} from './videoAdapter.js';
+import { extractVideoThumbnail, type VideoThumbnail } from './videoThumbnail.js';
+
+export interface OpenRouterVideoAdapterOptions {
+  pollIntervalMs?: number;
+  pollTimeoutMs?: number;
+  fetchTimeoutMs?: number;
+  maxVideoBytes?: number;
+  extractThumbnail?: (mp4Bytes: Buffer) => Promise<VideoThumbnail>;
+  retryPolicy?: RetryPolicy;
+  pollRetryPolicy?: RetryPolicy;
+}
+
+interface JobSnapshot {
+  jobId?: string;
+  pollingUrl?: string;
+  status?: string;
+  unsignedUrls?: string[];
+  signedUrls?: string[];
+  durationSeconds?: number;
+  usage?: GenerationUsage;
+  errorMessage?: string;
+}
+
+const DEFAULTS: Required<OpenRouterVideoAdapterOptions> = {
+  pollIntervalMs: 5_000,
+  pollTimeoutMs: 15 * 60_000,
+  fetchTimeoutMs: 2 * 60_000,
+  maxVideoBytes: 500 * 1024 * 1024,
+  extractThumbnail: extractVideoThumbnail,
+  retryPolicy: DEFAULT_POST_GEN_RETRY_POLICY,
+  pollRetryPolicy: DEFAULT_POLL_RETRY_POLICY
+};
+
+const MAX_CACHED_POLLING_URLS = 256;
+
+/**
+ * Standardized OpenRouter Video Generation API adapter (`/api/v1/videos`).
+ * Works across any OpenRouter video model declared in `server/model-catalog.yaml`
+ * (e.g., `meta/muse-video-2`, `alibaba/wan-3.0`, etc.): submit a job, poll the
+ * returned regional `polling_url` until completion, download the MP4 output, and
+ * extract a WebP thumbnail from its first frame server-side.
+ */
+export class OpenRouterVideoAdapter implements VideoGenerationAdapter {
+  private readonly options: Required<OpenRouterVideoAdapterOptions>;
+  private readonly pollingUrlByTaskId = new Map<string, string>();
+
+  constructor(
+    private readonly config: OpenRouterConfig,
+    private readonly fetchImpl: typeof fetch = fetch,
+    options: OpenRouterVideoAdapterOptions = {}
+  ) {
+    this.options = { ...DEFAULTS, ...options };
+  }
+
+  async generate(input: VideoGenerationInput): Promise<VideoGenerationResult> {
+    const task = await this.generateTask(input);
+    const video = await withRetry(() => this.downloadVideo(task, input.signal), {
+      policy: this.options.retryPolicy,
+      signal: input.signal,
+      isRetryable: (error) => isRetryablePostGenError(error, input.signal)
+    });
+    const thumbnail = await withRetry(() => this.prepareThumbnail(task, video.bytes), {
+      policy: this.options.retryPolicy,
+      signal: input.signal,
+      isRetryable: (error) => isRetryablePostGenError(error, input.signal)
+    });
+    return {
+      video,
+      thumbnail,
+      providerTask: task.providerTask,
+      usage: task.usage
+    };
+  }
+
+  async generateTask(input: VideoGenerationInput): Promise<CompletedVideoTask> {
+    const createSnapshot = await this.createJob(input);
+    const taskId = createSnapshot.jobId;
+    if (!taskId) throw new Error('OpenRouter video response did not include a job id.');
+    const pollingUrl = this.resolvePollingUrl(taskId, createSnapshot.pollingUrl);
+    this.rememberPollingUrl(taskId, pollingUrl);
+    input.onTaskCreated?.(taskId);
+
+    const finalSnapshot = isSuccessfulStatus(createSnapshot.status) && this.pickDownloadUrl(taskId, createSnapshot)
+      ? createSnapshot
+      : await this.pollJob(taskId, pollingUrl, input.signal);
+
+    return this.completedTaskFromSnapshot(taskId, input.model.id, finalSnapshot);
+  }
+
+  async refreshCompletedTask(taskId: string, modelId: string, signal?: AbortSignal): Promise<CompletedVideoTask> {
+    const pollingUrl = this.pollingUrlByTaskId.get(taskId) ?? this.defaultPollingUrl(taskId);
+    const snapshot = await withRetry(() => this.retrieveJob(pollingUrl, signal), {
+      policy: this.options.pollRetryPolicy,
+      signal,
+      isRetryable: (error) => isTransientError(error, signal)
+    });
+    if (isFailureStatus(snapshot.status)) {
+      throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage || snapshot.status || 'unknown failure'));
+    }
+    if (!isSuccessfulStatus(snapshot.status)) {
+      throw new Error(`OpenRouter video job ${taskId} is not complete (status: ${redact(snapshot.status || 'unknown')}).`);
+    }
+    return this.completedTaskFromSnapshot(taskId, modelId, snapshot);
+  }
+
+  async downloadVideo(
+    task: CompletedVideoTask,
+    signal?: AbortSignal
+  ): Promise<{ bytes: Buffer; contentType: 'video/mp4'; durationSeconds?: number }> {
+    if (task.videoSource.kind === 'inline') {
+      return { bytes: task.videoSource.bytes, contentType: 'video/mp4', durationSeconds: task.durationSeconds };
+    }
+    const url = task.videoSource.url;
+    const isAuthenticatedOpenRouterUrl = isTrustedOpenRouterVideoUrl(url, this.config.baseUrl);
+    const headers = isAuthenticatedOpenRouterUrl ? this.authHeaders(false) : undefined;
+    const redirect: RequestInit['redirect'] = isAuthenticatedOpenRouterUrl ? 'error' : 'follow';
+
+    const downloaded = await this.downloadBoundedVideo(url, headers, redirect, signal);
+    return {
+      bytes: downloaded.bytes,
+      contentType: 'video/mp4',
+      durationSeconds: task.durationSeconds
+    };
+  }
+
+  async prepareThumbnail(
+    _task: CompletedVideoTask,
+    videoBytes: Buffer | undefined
+  ): Promise<{ bytes: Buffer; contentType: 'image/jpeg' | 'image/png' | 'image/webp'; width?: number; height?: number }> {
+    if (!videoBytes) throw new Error('OpenRouter thumbnail extraction requires downloaded video bytes.');
+    const thumbnail = await this.options.extractThumbnail(videoBytes);
+    return { bytes: thumbnail.bytes, contentType: thumbnail.contentType, width: thumbnail.width, height: thumbnail.height };
+  }
+
+  private completedTaskFromSnapshot(taskId: string, modelId: string, snapshot: JobSnapshot): CompletedVideoTask {
+    const downloadUrl = this.pickDownloadUrl(taskId, snapshot) ?? this.defaultContentUrl(taskId);
+    return {
+      providerTask: { provider: 'openrouter', taskId, modelId, completedAt: new Date().toISOString() },
+      videoSource: { kind: 'url', url: downloadUrl },
+      thumbnailSource: { kind: 'extract_from_video' },
+      durationSeconds: snapshot.durationSeconds,
+      usage: snapshot.usage
+    };
+  }
+
+  private pickDownloadUrl(taskId: string, snapshot: JobSnapshot): string | undefined {
+    const unsigned = snapshot.unsignedUrls?.find((url) => isTrustedOpenRouterVideoUrl(url, this.config.baseUrl));
+    if (unsigned) return unsigned;
+    const signed = snapshot.signedUrls?.find((url) => isSafeHttpUrl(url));
+    if (signed) return signed;
+    if (isSuccessfulStatus(snapshot.status)) return this.defaultContentUrl(taskId);
+    return undefined;
+  }
+
+  private async createJob(input: VideoGenerationInput): Promise<JobSnapshot> {
+    const body = buildCreateRequestBody(input);
+    let response: Response;
+    try {
+      response = await this.fetchWithTimeout(
+        `${this.config.baseUrl}/api/v1/videos`,
+        {
+          method: 'POST',
+          headers: this.authHeaders(true),
+          redirect: 'error',
+          body: JSON.stringify(body)
+        },
+        'OpenRouter video job create timed out.',
+        input.signal
+      );
+    } catch (error) {
+      throw new Error(
+        `OpenRouter video job create failed before HTTP response: ${safeNetworkError(error)}. Check providers.openrouter.baseUrl and network access.`,
+        { cause: error }
+      );
+    }
+    const parsed = await parseJson(response);
+    if (!response.ok) throw new VideoProviderError(safeProviderError(response.status, parsed));
+    return jobSnapshot(parsed);
+  }
+
+  private async pollJob(taskId: string, initialPollingUrl: string, signal?: AbortSignal): Promise<JobSnapshot> {
+    const deadline = Date.now() + this.options.pollTimeoutMs;
+    let pollingUrl = initialPollingUrl;
+    let last: JobSnapshot = { jobId: taskId };
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw new Error('OpenRouter video job polling cancelled.');
+      await sleep(this.options.pollIntervalMs, signal);
+      const snapshot = await withRetry(() => this.retrieveJob(pollingUrl, signal), {
+        policy: this.options.pollRetryPolicy,
+        signal,
+        isRetryable: (error) => isTransientError(error, signal)
+      });
+      last = snapshot;
+      if (snapshot.pollingUrl) {
+        const nextUrl = this.resolvePollingUrl(taskId, snapshot.pollingUrl);
+        pollingUrl = nextUrl;
+        this.rememberPollingUrl(taskId, nextUrl);
+      }
+      if (isFailureStatus(snapshot.status)) {
+        throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage || snapshot.status || 'unknown failure'));
+      }
+      if (isSuccessfulStatus(snapshot.status)) {
+        return snapshot;
+      }
+    }
+    throw new Error(`OpenRouter video job timed out after ${this.options.pollTimeoutMs}ms; last status: ${redact(last.status || 'unknown')}.`);
+  }
+
+  private async retrieveJob(pollingUrl: string, signal?: AbortSignal): Promise<JobSnapshot> {
+    let response: Response;
+    try {
+      response = await this.fetchWithTimeout(
+        pollingUrl,
+        {
+          method: 'GET',
+          headers: this.authHeaders(false),
+          redirect: 'error'
+        },
+        'OpenRouter video job retrieve timed out.',
+        signal
+      );
+    } catch (error) {
+      throw new Error(`OpenRouter video job retrieve failed before HTTP response: ${safeNetworkError(error)}.`, { cause: error });
+    }
+    const parsed = await parseJson(response);
+    if (!response.ok) {
+      if (isTransientHttpStatus(response.status)) {
+        throw new HttpStatusError(
+          `OpenRouter video job retrieve failed (${response.status}).`,
+          response.status,
+          parseRetryAfterMs(response.headers.get('retry-after'))
+        );
+      }
+      throw new VideoProviderError(safeProviderError(response.status, parsed));
+    }
+    return jobSnapshot(parsed);
+  }
+
+  private async downloadBoundedVideo(
+    url: string,
+    headers: Record<string, string> | undefined,
+    redirect: RequestInit['redirect'],
+    signal?: AbortSignal
+  ): Promise<{ bytes: Buffer; contentType: 'video/mp4' }> {
+    const message = 'OpenRouter video download timed out.';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(message)), this.options.fetchTimeoutMs);
+    const abortFromParent = () => controller.abort(signal?.reason ?? new Error('OpenRouter video request cancelled.'));
+    let response: Response;
+    try {
+      if (signal?.aborted) abortFromParent();
+      else signal?.addEventListener('abort', abortFromParent, { once: true });
+      response = await this.fetchImpl(url, { method: 'GET', headers, redirect, signal: controller.signal });
+    } catch (error) {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abortFromParent);
+      if (controller.signal.aborted && error instanceof Error && error.name === 'AbortError') throw new Error(message);
+      if (controller.signal.aborted && controller.signal.reason instanceof Error) throw controller.signal.reason;
+      throw new Error(`OpenRouter video download failed before HTTP response: ${safeNetworkError(error)}.`, { cause: error });
+    }
+    try {
+      if (!response.ok) {
+        throw new HttpStatusError(
+          `OpenRouter video download failed (${response.status}).`,
+          response.status,
+          parseRetryAfterMs(response.headers.get('retry-after'))
+        );
+      }
+      const rawContentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+      if (!rawContentType) throw new Error('OpenRouter video download did not include a content-type header.');
+      const contentType = normalizeVideoContentType(rawContentType);
+      const lengthHeader = response.headers.get('content-length');
+      const declaredLength = lengthHeader ? Number(lengthHeader) : undefined;
+      if (declaredLength !== undefined && Number.isFinite(declaredLength) && declaredLength > this.options.maxVideoBytes) {
+        throw new Error('OpenRouter video download exceeded configured size limit.');
+      }
+      const bytes = await readBoundedBody(response, this.options.maxVideoBytes, controller.signal, message);
+      return { bytes, contentType };
+    } catch (error) {
+      if (controller.signal.aborted && error instanceof Error && error.name === 'AbortError') throw new Error(message);
+      if (controller.signal.aborted && controller.signal.reason instanceof Error) throw controller.signal.reason;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abortFromParent);
+    }
+  }
+
+  private authHeaders(includeJsonContentType: boolean): Record<string, string> {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${getConfiguredSecret(this.config.apiKeyEnv, 'OpenRouter API key')}`,
+      'X-Title': this.config.appName ?? 'Lucidio Studio'
+    };
+    if (this.config.siteUrl) headers['HTTP-Referer'] = this.config.siteUrl;
+    if (includeJsonContentType) headers['Content-Type'] = 'application/json';
+    return headers;
+  }
+
+  private resolvePollingUrl(taskId: string, candidate: string | undefined): string {
+    if (candidate && isTrustedOpenRouterVideoUrl(candidate, this.config.baseUrl)) return candidate;
+    return this.defaultPollingUrl(taskId);
+  }
+
+  private defaultPollingUrl(taskId: string): string {
+    return `${this.config.baseUrl}/api/v1/videos/${encodeURIComponent(taskId)}`;
+  }
+
+  private defaultContentUrl(taskId: string): string {
+    return `${this.config.baseUrl}/api/v1/videos/${encodeURIComponent(taskId)}/content?index=0`;
+  }
+
+  private rememberPollingUrl(taskId: string, pollingUrl: string): void {
+    if (this.pollingUrlByTaskId.has(taskId)) this.pollingUrlByTaskId.delete(taskId);
+    this.pollingUrlByTaskId.set(taskId, pollingUrl);
+    if (this.pollingUrlByTaskId.size > MAX_CACHED_POLLING_URLS) {
+      const oldest = this.pollingUrlByTaskId.keys().next().value;
+      if (oldest !== undefined) this.pollingUrlByTaskId.delete(oldest);
+    }
+  }
+
+  private async fetchWithTimeout(
+    input: Parameters<typeof fetch>[0],
+    init: RequestInit,
+    message: string,
+    signal?: AbortSignal
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(message)), this.options.fetchTimeoutMs);
+    const abortFromParent = () => controller.abort(signal?.reason ?? new Error('OpenRouter video request cancelled.'));
+    try {
+      if (signal?.aborted) abortFromParent();
+      else signal?.addEventListener('abort', abortFromParent, { once: true });
+      return await this.fetchImpl(input, { ...init, signal: controller.signal });
+    } catch (error) {
+      if (controller.signal.aborted && error instanceof Error && error.name === 'AbortError') throw new Error(message);
+      if (controller.signal.aborted && controller.signal.reason instanceof Error) throw controller.signal.reason;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abortFromParent);
+    }
+  }
+}
+
+export function buildCreateRequestBody(input: VideoGenerationInput): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    model: input.endpointId,
+    prompt: input.prompt
+  };
+  applyStandardParams(body, input.params);
+  applyReferences(body, input.references);
+  return body;
+}
+
+function applyStandardParams(body: Record<string, unknown>, params: Record<string, CatalogValue>): void {
+  if (typeof params.resolution === 'string') body.resolution = params.resolution;
+  if (typeof params.ratio === 'string' && params.ratio !== 'adaptive') body.aspect_ratio = params.ratio;
+  if (typeof params.size === 'string') body.size = params.size;
+  if (typeof params.duration === 'number') body.duration = params.duration;
+  if (typeof params.generate_audio === 'boolean') body.generate_audio = params.generate_audio;
+  if (typeof params.seed === 'number') body.seed = params.seed;
+  if (typeof params.task === 'string') body.task = params.task;
+  if (typeof params.quality === 'string') body.quality = params.quality;
+}
+
+function applyReferences(body: Record<string, unknown>, references: VideoReferenceInput[]): void {
+  const frameImages: Array<Record<string, unknown>> = [];
+  const inputReferences: Array<Record<string, unknown>> = [];
+
+  for (const reference of references) {
+    if (reference.intent === 'first_frame' || reference.intent === 'last_frame') {
+      frameImages.push({
+        type: 'image_url',
+        image_url: { url: reference.url },
+        frame_type: reference.intent
+      });
+    } else if (reference.intent === 'image_reference') {
+      inputReferences.push({
+        type: 'image_url',
+        image_url: { url: reference.url }
+      });
+    } else if (reference.intent === 'source_video') {
+      inputReferences.push({
+        type: 'video_url',
+        video_url: { url: reference.url }
+      });
+    } else if (reference.intent === 'audio_reference') {
+      inputReferences.push({
+        type: 'audio_url',
+        audio_url: { url: reference.url }
+      });
+    }
+  }
+
+  if (frameImages.length) body.frame_images = frameImages;
+  if (inputReferences.length) body.input_references = inputReferences;
+}
+
+function isTrustedOpenRouterVideoUrl(candidate: string, baseUrl: string): boolean {
+  try {
+    const parsed = new URL(candidate);
+    const base = new URL(baseUrl);
+    const protocolOk = parsed.protocol === base.protocol || parsed.protocol === 'https:';
+    if (!protocolOk) return false;
+    const hostOk = parsed.hostname === base.hostname || parsed.hostname.endsWith(`.${base.hostname}`);
+    if (!hostOk) return false;
+    if (base.port && parsed.port !== base.port) return false;
+    return parsed.pathname.startsWith('/api/v1/videos/');
+  } catch {
+    return false;
+  }
+}
+
+function isSafeHttpUrl(candidate: string): boolean {
+  try {
+    const parsed = new URL(candidate);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+async function parseJson(response: Response): Promise<unknown> {
+  const text = await response.text();
+  try { return text ? JSON.parse(text) : null; } catch { return null; }
+}
+
+function jobSnapshot(value: unknown): JobSnapshot {
+  const root = asRecord(value);
+  const output = asRecord(root?.output);
+  const errorValue = root?.error;
+  const errorMessage = typeof errorValue === 'string'
+    ? errorValue
+    : stringField(asRecord(errorValue), ['message']) ?? stringField(root, ['error_message', 'message']);
+  return {
+    jobId: stringField(root, ['id', 'generation_id', 'job_id']),
+    pollingUrl: stringField(root, ['polling_url', 'pollingUrl']),
+    status: stringField(root, ['status', 'state']),
+    unsignedUrls: stringArrayField(root, ['unsigned_urls', 'unsignedUrls']),
+    signedUrls: stringArrayField(root, ['urls']),
+    durationSeconds: numberField(output, ['duration', 'duration_seconds', 'durationSeconds']) ?? numberField(root, ['duration', 'duration_seconds']),
+    usage: normalizeProviderUsage(root?.usage),
+    errorMessage
+  };
+}
+
+function isSuccessfulStatus(status: string | undefined): boolean {
+  return ['completed', 'complete', 'succeeded', 'success', 'done'].includes(status?.toLowerCase() ?? '');
+}
+
+function isFailureStatus(status: string | undefined): boolean {
+  return ['failed', 'error', 'cancelled', 'canceled', 'expired'].includes(status?.toLowerCase() ?? '');
+}
+
+function normalizeVideoContentType(value: string): 'video/mp4' {
+  if (value === 'video/mp4' || value === 'application/octet-stream') return 'video/mp4';
+  throw new Error(`OpenRouter video output content type was ${value}, expected video/mp4.`);
+}
+
+async function readBoundedBody(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+  timeoutMessage: string
+): Promise<Buffer> {
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let rejectAbort: ((error: Error) => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
+  const abortRead = () => {
+    void reader.cancel(signal.reason ?? timeoutMessage).catch(() => undefined);
+    rejectAbort?.(signal.reason instanceof Error ? signal.reason : new Error(timeoutMessage));
+  };
+  try {
+    if (signal.aborted) abortRead();
+    else signal.addEventListener('abort', abortRead, { once: true });
+    while (true) {
+      const { done, value } = await Promise.race([reader.read(), abortPromise]);
+      if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error(timeoutMessage);
+      if (done) break;
+      const chunk = Buffer.from(value);
+      total += chunk.length;
+      if (total > maxBytes) {
+        await reader.cancel('OpenRouter video download exceeded configured size limit.').catch(() => undefined);
+        throw new Error('OpenRouter video download exceeded configured size limit.');
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    signal.removeEventListener('abort', abortRead);
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function stringField(record: Record<string, unknown> | undefined, keys: string[]): string | undefined {
+  if (!record) return undefined;
+  for (const key of keys) {
+    if (typeof record[key] === 'string' && (record[key] as string).trim()) return record[key] as string;
+  }
+  return undefined;
+}
+
+function stringArrayField(record: Record<string, unknown> | undefined, keys: string[]): string[] | undefined {
+  if (!record) return undefined;
+  for (const key of keys) {
+    const value = record[key];
+    if (Array.isArray(value)) {
+      const strings = value.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()));
+      if (strings.length) return strings;
+    }
+  }
+  return undefined;
+}
+
+function numberField(record: Record<string, unknown> | undefined, keys: string[]): number | undefined {
+  if (!record) return undefined;
+  for (const key of keys) {
+    if (typeof record[key] === 'number' && Number.isFinite(record[key])) return record[key] as number;
+  }
+  return undefined;
+}
+
+function safeProviderError(status: number, parsed: unknown): string {
+  const record = asRecord(parsed);
+  const message = stringField(asRecord(record?.error), ['message'])
+    ?? stringField(record, ['message', 'error'])
+    ?? `OpenRouter video generation failed (${status}).`;
+  return safeProviderErrorMessage(message);
+}
+
+function safeNetworkError(error: unknown): string {
+  return redact(error instanceof Error ? error.message : String(error)).slice(0, 300);
+}
+
+function safeProviderErrorMessage(value: string): string {
+  return redact(value)
+    .replace(/^Error:\s*/i, '')
+    .replace(/\b(?:request|trace|task|job|log|event|session|generation)[\s_-]*id\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:-]*["']?/gi, '')
+    .replace(/\b(?:requestId|traceId|taskId|jobId|logId|eventId|sessionId|generationId)\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:-]*["']?/gi, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\[\s*\]/g, '')
+    .replace(/\s+([,.;:])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/[\s,;:.-]+$/g, '')
+    .trim()
+    .slice(0, 300) || 'Video generation failed.';
+}
+
+function redact(value: string): string {
+  return value
+    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/AWS4-HMAC-SHA256 Credential=\S+/gi, 'AWS4-HMAC-SHA256 Credential=[redacted]')
+    .replace(/https?:\/\/\S+/gi, '[redacted-url]');
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new Error('OpenRouter video job polling cancelled.'));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('OpenRouter video job polling cancelled.')); }, { once: true });
+  });
+}

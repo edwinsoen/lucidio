@@ -16,9 +16,10 @@ import { BytePlusVideoAdapter } from './provider/byteplusVideoAdapter.js';
 import { GeminiImageAdapter } from './provider/geminiImageAdapter.js';
 import { GeminiVeoAdapter } from './provider/geminiVeoAdapter.js';
 import { GeminiOmniFlashAdapter } from './provider/geminiOmniFlashAdapter.js';
+import { OpenRouterVideoAdapter } from './provider/openRouterVideoAdapter.js';
 import type { ImageGenerationAdapter } from './provider/imageAdapter.js';
 import { VideoProviderError, type CompletedVideoTask, type VideoGenerationAdapter, type VideoReferenceInput } from './provider/videoAdapter.js';
-import { endpointRefForModel, geminiConfigOrThrow, hasConfiguredModel, loadProviderConfig, ProviderConfigError, type ProviderConfig } from './providerConfig.js';
+import { endpointRefForModel, geminiConfigOrThrow, hasConfiguredModel, loadProviderConfig, openRouterConfigOrThrow, ProviderConfigError, type ProviderConfig } from './providerConfig.js';
 import { RequestValidationError, supportedReferenceIntentsForModel, validateGenerateRequest } from './generationValidation.js';
 import { JobStore, type ImageJobCheckpoint, type VideoJobCheckpoint } from './jobs.js';
 import { assertContentTypeMatchesKey, contentTypeForKey, createGenerationObjectKey, createReferenceObjectKey, isImageContentType, isVideoContentType, validateObjectKey } from './mediaKeys.js';
@@ -52,6 +53,7 @@ export interface AppDependencies {
   production?: boolean;
   retryPolicy?: RetryPolicy;
   mediaRetryPolicy?: RetryPolicy;
+  autoResume?: boolean;
 }
 
 class PostGenerationStageError extends Error {
@@ -62,11 +64,16 @@ class PostGenerationStageError extends Error {
 }
 
 function isSupportedEndpoint(model: ModelCatalogEntry): boolean {
-  if (model.provider === 'gemini') {
-    if (model.modality === 'image') return model.endpoint === '/v1beta/interactions';
-    return model.endpoint === '/v1beta/interactions' || model.endpoint.endsWith(':predictLongRunning');
+  switch (model.provider) {
+    case 'gemini':
+      if (model.modality === 'image') return model.endpoint === '/v1beta/interactions';
+      return model.endpoint === '/v1beta/interactions' || model.endpoint.endsWith(':predictLongRunning');
+    case 'openrouter':
+      return model.modality === 'video' && model.endpoint === '/api/v1/videos';
+    case 'byteplus':
+      return (model.modality === 'image' && model.endpoint === '/api/v3/images/generations')
+        || (model.modality === 'video' && model.endpoint === '/api/v3/contents/generations/tasks');
   }
-  return (model.modality === 'image' && model.endpoint === '/api/v3/images/generations') || (model.modality === 'video' && model.endpoint === '/api/v3/contents/generations/tasks');
 }
 
 function supportedModelsResponse(catalog: ModelCatalog, config: ProviderConfig): ModelsResponse {
@@ -105,20 +112,30 @@ export function createApp(deps: AppDependencies = {}) {
   function imageAdapter(model: ModelCatalogEntry): ImageGenerationAdapter {
     if (deps.imageAdapter) return deps.imageAdapter;
     const cfg = config();
-    return model.provider === 'gemini'
-      ? new GeminiImageAdapter(geminiConfigOrThrow(cfg))
-      : new BytePlusImageAdapter(byteplusModelArk(cfg), fetch, { retryPolicy: postGenRetryPolicy });
+    switch (model.provider) {
+      case 'gemini':
+        return new GeminiImageAdapter(geminiConfigOrThrow(cfg));
+      case 'byteplus':
+        return new BytePlusImageAdapter(byteplusModelArk(cfg), fetch, { retryPolicy: postGenRetryPolicy });
+      case 'openrouter':
+        throw new RequestValidationError('Unsupported model', 'OpenRouter image generation is not supported.');
+    }
   }
   function videoAdapter(model: ModelCatalogEntry): VideoGenerationAdapter {
     if (deps.videoAdapter) return deps.videoAdapter;
     const cfg = config();
-    if (model.provider === 'gemini') {
-      const gemini = geminiConfigOrThrow(cfg);
-      return model.family === 'omni-flash'
-        ? new GeminiOmniFlashAdapter(gemini, fetch, { retryPolicy: postGenRetryPolicy })
-        : new GeminiVeoAdapter(gemini, fetch, { retryPolicy: postGenRetryPolicy });
+    switch (model.provider) {
+      case 'gemini': {
+        const gemini = geminiConfigOrThrow(cfg);
+        return model.family === 'omni-flash'
+          ? new GeminiOmniFlashAdapter(gemini, fetch, { retryPolicy: postGenRetryPolicy })
+          : new GeminiVeoAdapter(gemini, fetch, { retryPolicy: postGenRetryPolicy });
+      }
+      case 'openrouter':
+        return new OpenRouterVideoAdapter(openRouterConfigOrThrow(cfg), fetch, { retryPolicy: postGenRetryPolicy });
+      case 'byteplus':
+        return new BytePlusVideoAdapter(byteplusModelArk(cfg), fetch, { retryPolicy: postGenRetryPolicy });
     }
-    return new BytePlusVideoAdapter(byteplusModelArk(cfg), fetch, { retryPolicy: postGenRetryPolicy });
   }
 
   app.get('/api/models', (_req, res) => {
@@ -173,7 +190,11 @@ export function createApp(deps: AppDependencies = {}) {
       const currentCatalog = catalog();
       const validated = validateGenerateRequest(req.body, currentCatalog, cfg.storage.byteplusTos.keyPrefix);
       const endpointId = endpointRefForModel(cfg, validated.model);
-      const job = jobs.create();
+      const job = jobs.create({
+        modality: validated.model.modality,
+        modelId: validated.model.id,
+        keyPrefix: cfg.storage.byteplusTos.keyPrefix
+      });
       logger.info(`[job:${job.id}] accepted model=${validated.model.id} modality=${validated.model.modality} references=${validated.references.length}`);
       res.status(202).json({ ok: true, jobId: job.id, status: job.status });
       const controller = new AbortController();
@@ -217,6 +238,125 @@ export function createApp(deps: AppDependencies = {}) {
       }
       void runner.catch((error) => {
         safeFailJob(jobs, job.id, validated.model.modality, error, logger);
+      });
+    } catch (error) {
+      respondKnownError(res, error);
+    }
+  });
+
+  function startResumedVideoPollingJob(input: {
+    jobId: string;
+    model: ModelCatalogEntry;
+    adapter: VideoGenerationAdapter;
+    taskId: string;
+    generationId: string;
+    keyPrefix: string;
+    uploadedVideo?: StoredMediaAsset;
+    uploadedThumbnail?: StoredMediaAsset;
+  }) {
+    const { jobId, model, adapter, taskId, generationId, keyPrefix, uploadedVideo, uploadedThumbnail } = input;
+    const controller = new AbortController();
+    activeJobs.set(jobId, { controller, taskId, cancelProvider: adapter.cancel?.bind(adapter) });
+    const runner = (async () => {
+      const completedTask = adapter.resumeTask
+        ? await adapter.resumeTask(taskId, model.id, controller.signal)
+        : await adapter.refreshCompletedTask!(taskId, model.id, controller.signal);
+      if (jobs.get(jobId)?.cancelled || controller.signal.aborted) return;
+      const checkpoint: VideoJobCheckpoint = {
+        modality: 'video',
+        modelId: model.id,
+        generationId,
+        keyPrefix,
+        videoKey: uploadedVideo?.key ?? createGenerationObjectKey(keyPrefix, jobId, generationId, 'video/mp4'),
+        thumbnailKey: uploadedThumbnail?.key,
+        completedTask,
+        videoBytes: completedTask.videoSource.kind === 'inline' ? completedTask.videoSource.bytes : undefined,
+        videoContentType: completedTask.videoSource.kind === 'inline' ? completedTask.videoSource.contentType : undefined,
+        durationSeconds: completedTask.durationSeconds,
+        uploadedVideo,
+        uploadedThumbnail,
+        usage: completedTask.usage
+      };
+      jobs.patch(jobId, {
+        status: 'uploading',
+        progress: { label: generationProgressLabel('video', 'saving') },
+        checkpoint,
+        recovery: buildRecoveryHint(checkpoint)
+      });
+      await finalizeVideoJob({
+        jobs,
+        jobId,
+        checkpoint,
+        storage: storage(),
+        videoAdapter: adapter,
+        logger,
+        retryPolicy: postGenRetryPolicy,
+        signal: controller.signal
+      });
+    })().finally(() => activeJobs.delete(jobId));
+
+    void runner.catch((error) => {
+      safeFailJob(jobs, jobId, 'video', error, logger);
+    });
+  }
+
+  app.post('/api/generate/:jobId/resume', (req, res) => {
+    try {
+      const jobId = req.params.jobId;
+      const existing = jobs.get(jobId);
+      if (existing) {
+        return res.json({ ok: true, jobId: existing.id, status: existing.status });
+      }
+      const body = (req.body ?? {}) as RetryJobRequest;
+      const recovery = body?.recovery;
+      if (!recovery || typeof recovery.modelId !== 'string' || !recovery.providerTask?.taskId) {
+        return res.status(404).json(apiError('Job not resumable', `No resumable generation state exists for ${jobId}.`, 'not_found'));
+      }
+      const cfg = config();
+      const model = catalog().models.find((item) => item.id === recovery.modelId);
+      if (!model || model.modality !== 'video' || !hasConfiguredModel(cfg, model)) {
+        throw new RequestValidationError('Unsupported resume model', `Model ${recovery.modelId} is not a configured video model.`);
+      }
+      if (recovery.providerTask.provider !== model.provider) {
+        throw new RequestValidationError('Invalid resume metadata', 'Recovery provider does not match the model provider.');
+      }
+      const adapter = videoAdapter(model);
+      if (!adapter.resumeTask && !adapter.refreshCompletedTask) {
+        return res.status(410).json(apiError('Resume unavailable', 'This provider does not support resuming an in-flight task after a server restart.', 'recovery_expired'));
+      }
+      const keyPrefix = cfg.storage.byteplusTos.keyPrefix;
+      const uploadedVideo = validateRecoveredAsset(recovery.uploadedVideo, keyPrefix, 'video');
+      const uploadedThumbnail = validateRecoveredAsset(recovery.uploadedThumbnail, keyPrefix, 'image');
+      const taskId = recovery.providerTask.taskId.trim();
+      const generationId = sanitizeGenerationId(recovery.generationId) ?? `gen_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+      jobs.createWithId(jobId, {
+        modality: 'video',
+        modelId: model.id,
+        generationId,
+        keyPrefix,
+        status: 'running',
+        progress: { label: generationProgressLabel('video', 'generating') },
+        recovery: {
+          modelId: model.id,
+          generationId,
+          providerTask: { provider: model.provider, taskId, modelId: model.id, completedAt: recovery.providerTask.completedAt },
+          uploadedVideo,
+          uploadedThumbnail
+        }
+      });
+      logger.info(`[job:${jobId}] client-resume-polling model=${model.id} provider=${model.provider}`);
+      res.status(202).json({ ok: true, jobId, status: 'running' });
+
+      startResumedVideoPollingJob({
+        jobId,
+        model,
+        adapter,
+        taskId,
+        generationId,
+        keyPrefix,
+        uploadedVideo,
+        uploadedThumbnail
       });
     } catch (error) {
       respondKnownError(res, error);
@@ -506,7 +646,126 @@ export function createApp(deps: AppDependencies = {}) {
     res.sendFile(path.join(staticDir, 'index.html'));
   });
 
+  if (deps.autoResume !== false) {
+    resumePersistedJobs();
+  }
+
   return app;
+
+  function resumePersistedJobs() {
+    const pending = jobs.list().filter(
+      (job) => !job.cancelled && (job.status === 'queued' || job.status === 'running' || job.status === 'uploading')
+    );
+    if (!pending.length) return;
+
+    let currentCatalog: ModelCatalog;
+    let cfg: ProviderConfig;
+    try {
+      currentCatalog = catalog();
+      cfg = config();
+    } catch (error) {
+      logger.warn(`[jobs] skipping startup auto-resume due to config/catalog error: ${safeErrorMessage(error)}`);
+      return;
+    }
+
+    const keyPrefix = cfg.storage.byteplusTos.keyPrefix;
+    for (const job of pending) {
+      const modality: GenerationModality = job.modality === 'video' ? 'video' : 'image';
+      const modelId = job.recovery?.modelId ?? job.modelId;
+      const model = modelId ? currentCatalog.models.find((item) => item.id === modelId) : undefined;
+      const generationId = sanitizeGenerationId(job.recovery?.generationId ?? job.generationId)
+        ?? `gen_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+      if (job.status === 'uploading' && model?.modality === 'video' && hasConfiguredModel(cfg, model) && job.resumableTask) {
+        const resumable = job.resumableTask;
+        const canDownloadVideo = Boolean(resumable.videoUrl || job.recovery?.uploadedVideo);
+        const canPrepareThumb = Boolean(resumable.thumbnailUrl || resumable.extractThumbnailFromVideo || job.recovery?.uploadedThumbnail);
+        if (canDownloadVideo && canPrepareThumb) {
+          const uploadedVideo = safeValidateRecoveredAsset(job.recovery?.uploadedVideo, keyPrefix, 'video');
+          const uploadedThumbnail = safeValidateRecoveredAsset(job.recovery?.uploadedThumbnail, keyPrefix, 'image');
+          const adapter = videoAdapter(model);
+          const completedTask: CompletedVideoTask = {
+            providerTask: resumable.providerTask,
+            videoSource: resumable.videoUrl
+              ? { kind: 'url', url: resumable.videoUrl, waitForFileId: resumable.waitForFileId }
+              : { kind: 'inline', bytes: Buffer.alloc(0), contentType: 'video/mp4' },
+            thumbnailSource: resumable.thumbnailUrl
+              ? { kind: 'url', url: resumable.thumbnailUrl }
+              : { kind: 'extract_from_video' },
+            durationSeconds: resumable.durationSeconds,
+            usage: resumable.usage
+          };
+          const checkpoint: VideoJobCheckpoint = {
+            modality: 'video',
+            modelId: model.id,
+            generationId,
+            keyPrefix,
+            videoKey: uploadedVideo?.key ?? createGenerationObjectKey(keyPrefix, job.id, generationId, 'video/mp4'),
+            thumbnailKey: uploadedThumbnail?.key,
+            completedTask,
+            durationSeconds: resumable.durationSeconds,
+            uploadedVideo,
+            uploadedThumbnail,
+            usage: resumable.usage
+          };
+          jobs.patch(job.id, { checkpoint, progress: { label: 'Resuming video' } });
+          logger.info(`[job:${job.id}] startup-resume-uploading model=${model.id}`);
+          const controller = new AbortController();
+          activeJobs.set(job.id, { controller, taskId: resumable.providerTask.taskId, cancelProvider: adapter.cancel?.bind(adapter) });
+          void finalizeVideoJob({
+            jobs,
+            jobId: job.id,
+            checkpoint,
+            storage: storage(),
+            videoAdapter: adapter,
+            logger,
+            retryPolicy: postGenRetryPolicy,
+            signal: controller.signal
+          }).finally(() => activeJobs.delete(job.id)).catch((error) => {
+            safeFailJob(jobs, job.id, 'video', error, logger);
+          });
+          continue;
+        }
+      }
+
+      if (
+        (job.status === 'running' || job.status === 'uploading')
+        && model?.modality === 'video'
+        && hasConfiguredModel(cfg, model)
+        && job.recovery?.providerTask?.taskId
+      ) {
+        const adapter = videoAdapter(model);
+        if (adapter.resumeTask || (job.status === 'uploading' && adapter.refreshCompletedTask)) {
+          const uploadedVideo = safeValidateRecoveredAsset(job.recovery.uploadedVideo, keyPrefix, 'video');
+          const uploadedThumbnail = safeValidateRecoveredAsset(job.recovery.uploadedThumbnail, keyPrefix, 'image');
+          logger.info(`[job:${job.id}] startup-resume-polling model=${model.id} task=${job.recovery.providerTask.taskId}`);
+          startResumedVideoPollingJob({
+            jobId: job.id,
+            model,
+            adapter,
+            taskId: job.recovery.providerTask.taskId,
+            generationId,
+            keyPrefix,
+            uploadedVideo,
+            uploadedThumbnail
+          });
+          continue;
+        }
+      }
+
+      logger.warn(`[job:${job.id}] interrupted-by-restart status=${job.status} modality=${modality}`);
+      jobs.patch(job.id, {
+        status: 'failed',
+        progress: { label: generationProgressLabel(modality, 'failed') },
+        error: 'Generation was interrupted by a server restart.',
+        retryable: false,
+        failedStage: undefined,
+        recovery: undefined,
+        checkpoint: undefined,
+        resumableTask: undefined
+      });
+    }
+  }
 }
 
 async function renderThumbnail(input: {
@@ -699,6 +958,7 @@ async function finalizeImageJob(input: {
       failedStage: undefined,
       recovery: undefined,
       checkpoint: undefined,
+      resumableTask: undefined,
       result: { media: { ...primary, kind: 'image', role: 'primary' }, usage: checkpoint.usage }
     });
     input.logger.info(`[job:${jobId}] complete key=${primary.key} size=${primary.size}`);
@@ -749,6 +1009,23 @@ async function runVideoJob(input: {
 
   const generationId = `gen_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   let checkpoint: VideoJobCheckpoint;
+  const onProviderTaskCreated = (taskId: string) => {
+    input.onTaskCreated?.(taskId);
+    if (jobs.get(jobId)?.cancelled) return;
+    jobs.patch(jobId, {
+      status: 'running',
+      progress: { label: generationProgressLabel('video', 'generating') },
+      modality: 'video',
+      modelId: validated.model.id,
+      generationId,
+      keyPrefix: input.keyPrefix,
+      recovery: {
+        modelId: validated.model.id,
+        generationId,
+        providerTask: { provider: validated.model.provider, taskId, modelId: validated.model.id }
+      }
+    });
+  };
 
   if (input.videoAdapter.generateTask) {
     const completedTask = await input.videoAdapter.generateTask({
@@ -758,10 +1035,7 @@ async function runVideoJob(input: {
       params: validated.providerParams,
       references,
       signal: input.signal,
-      onTaskCreated: (taskId) => {
-        input.onTaskCreated?.(taskId);
-        if (!jobs.get(jobId)?.cancelled) jobs.patch(jobId, { status: 'running', progress: { label: generationProgressLabel('video', 'generating') } });
-      }
+      onTaskCreated: onProviderTaskCreated
     });
     if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
     checkpoint = {
@@ -784,10 +1058,7 @@ async function runVideoJob(input: {
       params: validated.providerParams,
       references,
       signal: input.signal,
-      onTaskCreated: (taskId) => {
-        input.onTaskCreated?.(taskId);
-        if (!jobs.get(jobId)?.cancelled) jobs.patch(jobId, { status: 'running', progress: { label: generationProgressLabel('video', 'generating') } });
-      }
+      onTaskCreated: onProviderTaskCreated
     });
     if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
     const completedTask: CompletedVideoTask = {
@@ -817,7 +1088,12 @@ async function runVideoJob(input: {
   }
 
   input.logger.info(`[job:${jobId}] video-provider-complete task=${checkpoint.completedTask.providerTask.taskId}`);
-  jobs.patch(jobId, { status: 'uploading', progress: { label: generationProgressLabel('video', 'saving') }, checkpoint });
+  jobs.patch(jobId, {
+    status: 'uploading',
+    progress: { label: generationProgressLabel('video', 'saving') },
+    checkpoint,
+    recovery: buildRecoveryHint(checkpoint)
+  });
 
   await finalizeVideoJob({
     jobs,
@@ -919,6 +1195,7 @@ async function finalizeVideoJob(input: {
         await cleanupOnCancel();
         return;
       }
+      jobs.patch(jobId, { recovery: buildRecoveryHint(checkpoint) });
     } else {
       checkpoint.videoBytes = undefined;
     }
@@ -987,6 +1264,7 @@ async function finalizeVideoJob(input: {
       failedStage: undefined,
       recovery: undefined,
       checkpoint: undefined,
+      resumableTask: undefined,
       result: {
         media: {
           ...primary,
@@ -1117,7 +1395,8 @@ function safeFailJob(jobs: JobStore, jobId: string, modality: GenerationModality
     retryable: false,
     failedStage: undefined,
     recovery: undefined,
-    checkpoint: undefined
+    checkpoint: undefined,
+    resumableTask: undefined
   });
 }
 
@@ -1135,6 +1414,14 @@ function buildRecoveryHint(checkpoint: VideoJobCheckpoint | ImageJobCheckpoint):
     modelId: checkpoint.modelId,
     generationId: checkpoint.generationId
   };
+}
+
+function safeValidateRecoveredAsset(asset: StoredMediaAsset | undefined, keyPrefix: string, expectedKind: 'video' | 'image'): StoredMediaAsset | undefined {
+  try {
+    return validateRecoveredAsset(asset, keyPrefix, expectedKind);
+  } catch {
+    return undefined;
+  }
 }
 
 function validateRecoveredAsset(asset: StoredMediaAsset | undefined, keyPrefix: string, expectedKind: 'video' | 'image'): StoredMediaAsset | undefined {
@@ -1229,6 +1516,7 @@ function sanitizePublicFailureDetail(value: string): string {
     .trim()
     .replace(/^Error:\s*/i, '')
     .replace(/^BytePlus\s+video\s+task\s+failed:\s*/i, '')
+    .replace(/^OpenRouter\s+video\s+(?:task|job)\s+failed:\s*/i, '')
     .replace(/\b(?:request|trace|task|job|log|event|session)[\s_-]*id\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:-]*["']?/gi, '')
     .replace(/\b(?:requestId|traceId|taskId|jobId|logId|eventId|sessionId)\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:-]*["']?/gi, '')
     .replace(/\(\s*\)/g, '')

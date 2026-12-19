@@ -19,7 +19,7 @@ export interface ValidatedGenerateRequest {
 const UI_TOP_LEVEL_KEYS = new Set([
   'mode', 'modelId', 'prompt', 'ratio', 'res', 'length', 'fps', 'camera', 'audio', 'guidance', 'seed', 'params', 'references', 'referenceSelections', 'projectId', 'sceneId'
 ]);
-const PROVIDER_PARAMS_EXCLUDED_FROM_CLIENT = new Set(['model', 'prompt', 'image', 'content', 'callback_url', 'execution_expires_after', 'safety_identifier', 'response_format', 'input', 'instances', 'parameters', 'image_size', 'aspect_ratio', 'mime_type', 'numberOfVideos']);
+const PROVIDER_PARAMS_EXCLUDED_FROM_CLIENT = new Set(['model', 'prompt', 'image', 'content', 'callback_url', 'execution_expires_after', 'safety_identifier', 'response_format', 'input', 'instances', 'parameters', 'image_size', 'aspect_ratio', 'mime_type', 'numberOfVideos', 'frame_images', 'input_references', 'previous_job_id']);
 const SINGLE_OUTPUT_REJECTED_PARAMS = new Set(['sequential_image_generation', 'sequential_image_generation_options.max_images']);
 const VIDEO_REFERENCE_INTENTS: VideoReferenceIntent[] = ['image_reference', 'first_frame', 'last_frame', 'source_video', 'audio_reference', 'sample_task'];
 
@@ -45,7 +45,7 @@ export function supportedReferenceIntentsForModel(model: ModelCatalogEntry): Vid
   if (tasks.has('multimodal-reference-to-video') || tasks.has('image-to-video-first-frame') || tasks.has('image-to-video-first-and-last-frames')) intents.add('image_reference');
   if (tasks.has('image-to-video-first-frame') || tasks.has('image-to-video-first-and-last-frames')) intents.add('first_frame');
   if (tasks.has('image-to-video-first-and-last-frames')) intents.add('last_frame');
-  if (tasks.has('video-modification') || tasks.has('video-extension')) intents.add('source_video');
+  if (tasks.has('video-reference') || tasks.has('video-modification') || tasks.has('video-extension')) intents.add('source_video');
   return [...intents];
 }
 
@@ -82,9 +82,9 @@ function validateVideoRequest(raw: Record<string, unknown>, model: ModelCatalogE
 
   const params = optionalParamRecord(raw.params);
   const providerParams = validateParams(params, model);
-  // BytePlus derives the Lucidio thumbnail from the provider's returned last frame; Gemini video
-  // (Veo, Omni Flash) returns only an MP4 and the thumbnail is extracted server-side instead.
-  if (model.provider !== 'gemini') {
+  // BytePlus derives the Lucidio thumbnail from the provider's returned last frame; Gemini and
+  // OpenRouter video models return only an MP4 and the thumbnail is extracted server-side instead.
+  if (model.provider === 'byteplus') {
     if (providerParams.return_last_frame === false) throw new RequestValidationError('Last-frame thumbnail is required', 'return_last_frame cannot be disabled for Lucidio video generation.');
     if (providerParams.draft === true) throw new RequestValidationError('Draft mode is not compatible with thumbnails', 'Draft mode disables last-frame return, which Lucidio uses as the video thumbnail.');
     providerParams.return_last_frame = true;
@@ -104,9 +104,15 @@ function validateVideoRequest(raw: Record<string, unknown>, model: ModelCatalogE
   if (seed !== undefined && parameter(model, 'seed')) setCanonicalParameter(providerParams, model, 'seed', validateCatalogParamValue(parameter(model, 'seed')!, seed));
 
   const references = validateReferences(raw.references, model, 'video', mediaKeyPrefix);
+  if (providerParams.task === 'edit' || providerParams.task === 'extend') {
+    const sourceVideoCount = references.filter((reference) => reference.intent === 'source_video').length;
+    if (sourceVideoCount !== 1) {
+      throw new RequestValidationError('Source video required', `Task "${providerParams.task}" requires exactly one source_video reference.`);
+    }
+  }
   // BytePlus first-frame and first-and-last-frame generation require ratio=adaptive
   // because output dimensions follow the first-frame image.
-  if (model.provider !== 'gemini' && references.some((reference) => reference.intent === 'first_frame' || reference.intent === 'last_frame')) {
+  if (model.provider === 'byteplus' && references.some((reference) => reference.intent === 'first_frame' || reference.intent === 'last_frame')) {
     providerParams.ratio = 'adaptive';
   }
   return {
@@ -305,6 +311,15 @@ function validateVideoReferences(value: unknown[], model: ModelCatalogEntry, med
     throw new RequestValidationError('Incompatible reference combination', 'first_frame and last_frame references cannot be combined with image_reference or source_video references.');
   }
 
+  const imageReferenceCount = references.filter((reference) => reference.intent === 'image_reference').length;
+  if (model.capabilities.maxReferenceImages !== undefined && imageReferenceCount > model.capabilities.maxReferenceImages) {
+    throw new RequestValidationError('Too many reference images', `${model.displayName} supports at most ${model.capabilities.maxReferenceImages} reference image(s).`);
+  }
+  const sourceVideoCount = references.filter((reference) => reference.intent === 'source_video').length;
+  if (model.capabilities.maxReferenceVideos !== undefined && sourceVideoCount > model.capabilities.maxReferenceVideos) {
+    throw new RequestValidationError('Too many reference videos', `${model.displayName} supports at most ${model.capabilities.maxReferenceVideos} reference video(s).`);
+  }
+
   return references;
 }
 
@@ -342,7 +357,7 @@ function validateMediaAsset(value: unknown, label: string, mediaKeyPrefix: strin
 function validateProviderTask(value: unknown, label: string): GenerationProviderTask {
   const task = record(value, label);
   const provider = stringValue(task.provider, `${label}.provider`);
-  if (provider !== 'byteplus' && provider !== 'gemini') throw new RequestValidationError('Invalid reference media', `${label}.provider must be byteplus or gemini.`);
+  if (provider !== 'byteplus' && provider !== 'gemini' && provider !== 'openrouter') throw new RequestValidationError('Invalid reference media', `${label}.provider must be byteplus, gemini, or openrouter.`);
   return { provider, taskId: stringValue(task.taskId, `${label}.taskId`), modelId: stringValue(task.modelId, `${label}.modelId`), completedAt: optionalString(task.completedAt, `${label}.completedAt`) };
 }
 

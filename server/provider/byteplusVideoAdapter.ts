@@ -2,9 +2,11 @@ import { getConfiguredSecret, type BytePlusModelArkConfig } from '../providerCon
 import type { CatalogValue } from '../modelCatalog.js';
 import type { GenerationUsage } from '../contracts.js';
 import {
+  DEFAULT_CONNECT_RETRY_POLICY,
   DEFAULT_POLL_RETRY_POLICY,
   DEFAULT_POST_GEN_RETRY_POLICY,
   HttpStatusError,
+  isPreConnectError,
   isRetryablePostGenError,
   isTransientError,
   isTransientHttpStatus,
@@ -30,6 +32,7 @@ interface BytePlusVideoAdapterOptions {
   maxThumbnailBytes?: number;
   retryPolicy?: RetryPolicy;
   pollRetryPolicy?: RetryPolicy;
+  connectRetryPolicy?: RetryPolicy;
 }
 
 interface TaskSnapshot {
@@ -49,7 +52,8 @@ const DEFAULTS: Required<BytePlusVideoAdapterOptions> = {
   maxVideoBytes: 500 * 1024 * 1024,
   maxThumbnailBytes: 20 * 1024 * 1024,
   retryPolicy: DEFAULT_POST_GEN_RETRY_POLICY,
-  pollRetryPolicy: DEFAULT_POLL_RETRY_POLICY
+  pollRetryPolicy: DEFAULT_POLL_RETRY_POLICY,
+  connectRetryPolicy: DEFAULT_CONNECT_RETRY_POLICY
 };
 
 export class BytePlusVideoAdapter implements VideoGenerationAdapter {
@@ -91,6 +95,21 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
       ? createSnapshot
       : await this.pollTask(taskId, input.signal);
     return this.completedTaskFromSnapshot(taskId, input.model.id, finalSnapshot);
+  }
+
+  async resumeTask(taskId: string, modelId: string, signal?: AbortSignal): Promise<CompletedVideoTask> {
+    const initial = await withRetry(() => this.retrieveTask(taskId, signal), {
+      policy: this.options.pollRetryPolicy,
+      signal,
+      isRetryable: (error) => isTransientError(error, signal)
+    });
+    if (isFailureStatus(initial.status)) {
+      throw new VideoProviderError(safeProviderErrorMessage(initial.errorMessage || initial.status || 'unknown failure'));
+    }
+    const finalSnapshot = isSuccessfulStatus(initial.status) && initial.videoUrl && initial.thumbnailUrl
+      ? initial
+      : await this.pollTask(taskId, signal);
+    return this.completedTaskFromSnapshot(taskId, modelId, finalSnapshot);
   }
 
   async refreshCompletedTask(taskId: string, modelId: string, signal?: AbortSignal): Promise<CompletedVideoTask> {
@@ -168,11 +187,18 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
     };
     let response: Response;
     try {
-      response = await this.fetchWithTimeout(`${this.config.baseUrl}/api/v3/contents/generations/tasks`, {
-        method: 'POST',
-        headers: this.authHeaders(),
-        body: JSON.stringify(body)
-      }, 'BytePlus video task create timed out.', input.signal);
+      response = await withRetry(
+        () => this.fetchWithTimeout(`${this.config.baseUrl}/api/v3/contents/generations/tasks`, {
+          method: 'POST',
+          headers: this.authHeaders(),
+          body: JSON.stringify(body)
+        }, 'BytePlus video task create timed out.', input.signal),
+        {
+          policy: this.options.connectRetryPolicy,
+          signal: input.signal,
+          isRetryable: (error) => isPreConnectError(error, input.signal)
+        }
+      );
     } catch (error) {
       throw new Error(`BytePlus video task create failed before HTTP response: ${safeNetworkError(error)}. Check providers.byteplus.modelArk.baseUrl, endpoint region, and network access.`, { cause: error });
     }

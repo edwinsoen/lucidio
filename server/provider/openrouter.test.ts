@@ -1,0 +1,333 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { loadModelCatalog, type ModelCatalogEntry } from '../modelCatalog.js';
+import type { OpenRouterConfig } from '../providerConfig.js';
+import { HttpStatusError, type RetryPolicy } from '../retry.js';
+import type { VideoThumbnail } from './videoThumbnail.js';
+import { OpenRouterVideoAdapter } from './openRouterVideoAdapter.js';
+import { VideoProviderError } from './videoAdapter.js';
+
+const catalog = loadModelCatalog();
+const openRouterConfig: OpenRouterConfig = {
+  baseUrl: 'https://openrouter.example.test',
+  apiKeyEnv: 'TEST_OPENROUTER_API_KEY',
+  siteUrl: 'https://lucidio.example.test',
+  appName: 'Lucidio Test'
+};
+process.env.TEST_OPENROUTER_API_KEY = 'test-openrouter-secret';
+
+const fastRetry: RetryPolicy = { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 5, factor: 2, jitter: 0 };
+
+function model(id: string): ModelCatalogEntry {
+  const found = catalog.models.find((entry) => entry.id === id);
+  assert.ok(found, `catalog is missing ${id}`);
+  return found;
+}
+
+const stubThumbnail = async (): Promise<VideoThumbnail> => ({
+  bytes: Buffer.from('thumb-webp'),
+  contentType: 'image/webp',
+  width: 320,
+  height: 180
+});
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+}
+
+describe('OpenRouterVideoAdapter (/api/v1/videos)', () => {
+  it('runs meta/muse-video-2 end-to-end with input_references, regional polling_url, unsigned_urls download, and thumbnail extraction', async () => {
+    const mp4 = Buffer.from('muse-video-2-mp4');
+    const requests: Array<{ url: string; method: string; auth?: string; referer?: string; title?: string; body?: Record<string, unknown> }> = [];
+    let polls = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+      requests.push({
+        url,
+        method,
+        auth: headers.get('authorization') ?? undefined,
+        referer: headers.get('http-referer') ?? undefined,
+        title: headers.get('x-title') ?? undefined,
+        body
+      });
+      if (url === 'https://openrouter.example.test/api/v1/videos' && method === 'POST') {
+        return jsonResponse({
+          id: 'gen-vid-1789480874-Ab3dEf9hIjKlMnOpQrSt',
+          polling_url: 'https://eu.openrouter.example.test/api/v1/videos/gen-vid-1789480874-Ab3dEf9hIjKlMnOpQrSt',
+          status: 'pending'
+        }, 202);
+      }
+      if (url === 'https://eu.openrouter.example.test/api/v1/videos/gen-vid-1789480874-Ab3dEf9hIjKlMnOpQrSt' && method === 'GET') {
+        polls += 1;
+        if (polls === 1) {
+          return jsonResponse({
+            id: 'gen-vid-1789480874-Ab3dEf9hIjKlMnOpQrSt',
+            polling_url: url,
+            status: 'in_progress',
+            status_detail: 'generating',
+            progress: 45
+          });
+        }
+        return jsonResponse({
+          id: 'gen-vid-1789480874-Ab3dEf9hIjKlMnOpQrSt',
+          polling_url: url,
+          status: 'completed',
+          output: { duration: 12 },
+          unsigned_urls: ['https://eu.openrouter.example.test/api/v1/videos/gen-vid-1789480874-Ab3dEf9hIjKlMnOpQrSt/content?index=0'],
+          urls: ['https://signed-storage.example.test/video.mp4'],
+          usage: { cost: 0.96, is_byok: false }
+        });
+      }
+      if (url === 'https://eu.openrouter.example.test/api/v1/videos/gen-vid-1789480874-Ab3dEf9hIjKlMnOpQrSt/content?index=0') {
+        return new Response(mp4, { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': String(mp4.length) } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const adapter = new OpenRouterVideoAdapter(openRouterConfig, fetchImpl, {
+      pollIntervalMs: 1,
+      pollTimeoutMs: 500,
+      extractThumbnail: stubThumbnail,
+      retryPolicy: fastRetry,
+      pollRetryPolicy: fastRetry
+    });
+    const taskIds: string[] = [];
+    const result = await adapter.generate({
+      model: model('meta/muse-video-2'),
+      endpointId: 'meta/muse-video-2',
+      prompt: 'A stylish product commercial with synchronized sound',
+      params: { resolution: '720p', ratio: '16:9', duration: 12, task: 'edit' },
+      references: [
+        { generationId: 'img-1', intent: 'image_reference', url: 'https://tos.example.test/ref.png', contentType: 'image/png', kind: 'image' },
+        { generationId: 'vid-1', intent: 'source_video', url: 'https://tos.example.test/src.mp4', contentType: 'video/mp4', kind: 'video' }
+      ],
+      onTaskCreated: (id) => taskIds.push(id)
+    });
+
+    assert.deepEqual(result.video.bytes, mp4);
+    assert.equal(result.video.contentType, 'video/mp4');
+    assert.equal(result.video.durationSeconds, 12);
+    assert.equal(result.thumbnail.contentType, 'image/webp');
+    assert.equal(result.thumbnail.width, 320);
+    assert.equal(result.providerTask.provider, 'openrouter');
+    assert.equal(result.providerTask.taskId, 'gen-vid-1789480874-Ab3dEf9hIjKlMnOpQrSt');
+    assert.equal(result.providerTask.modelId, 'meta/muse-video-2');
+    assert.equal(result.usage, undefined);
+    assert.deepEqual(taskIds, ['gen-vid-1789480874-Ab3dEf9hIjKlMnOpQrSt']);
+
+    const post = requests.find((req) => req.method === 'POST');
+    assert.equal(post?.auth, 'Bearer test-openrouter-secret');
+    assert.equal(post?.referer, 'https://lucidio.example.test');
+    assert.equal(post?.title, 'Lucidio Test');
+    assert.deepEqual(post?.body, {
+      model: 'meta/muse-video-2',
+      prompt: 'A stylish product commercial with synchronized sound',
+      resolution: '720p',
+      aspect_ratio: '16:9',
+      duration: 12,
+      task: 'edit',
+      input_references: [
+        { type: 'image_url', image_url: { url: 'https://tos.example.test/ref.png' } },
+        { type: 'video_url', video_url: { url: 'https://tos.example.test/src.mp4' } }
+      ]
+    });
+
+    const contentReq = requests.find((req) => req.url.includes('/content?index=0'));
+    assert.equal(contentReq?.auth, 'Bearer test-openrouter-secret');
+  });
+
+  it('runs alibaba/wan-3.0 with frame_images, seed, and generate_audio=false through the same adapter', async () => {
+    const mp4 = Buffer.from('wan-3-0-mp4');
+    let postBody: Record<string, unknown> | undefined;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url === 'https://openrouter.example.test/api/v1/videos' && method === 'POST') {
+        postBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonResponse({
+          id: 'gen-vid-wan-1',
+          polling_url: 'https://openrouter.example.test/api/v1/videos/gen-vid-wan-1',
+          status: 'pending'
+        }, 202);
+      }
+      if (url === 'https://openrouter.example.test/api/v1/videos/gen-vid-wan-1') {
+        return jsonResponse({
+          id: 'gen-vid-wan-1',
+          status: 'completed',
+          unsigned_urls: ['https://openrouter.example.test/api/v1/videos/gen-vid-wan-1/content?index=0']
+        });
+      }
+      if (url === 'https://openrouter.example.test/api/v1/videos/gen-vid-wan-1/content?index=0') {
+        return new Response(mp4, { status: 200, headers: { 'content-type': 'video/mp4' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const adapter = new OpenRouterVideoAdapter(openRouterConfig, fetchImpl, {
+      pollIntervalMs: 1,
+      pollTimeoutMs: 500,
+      extractThumbnail: stubThumbnail,
+      retryPolicy: fastRetry,
+      pollRetryPolicy: fastRetry
+    });
+    const result = await adapter.generate({
+      model: model('alibaba/wan-3.0'),
+      endpointId: 'alibaba/wan-3.0',
+      prompt: 'Smooth transition between day and night',
+      params: { resolution: '1080p', ratio: '9:16', duration: 8, generate_audio: false, seed: 42 },
+      references: [
+        { generationId: 'f1', intent: 'first_frame', url: 'https://tos.example.test/first.jpg', contentType: 'image/jpeg', kind: 'image' },
+        { generationId: 'f2', intent: 'last_frame', url: 'https://tos.example.test/last.jpg', contentType: 'image/jpeg', kind: 'image' }
+      ]
+    });
+
+    assert.deepEqual(result.video.bytes, mp4);
+    assert.deepEqual(postBody, {
+      model: 'alibaba/wan-3.0',
+      prompt: 'Smooth transition between day and night',
+      resolution: '1080p',
+      aspect_ratio: '9:16',
+      duration: 8,
+      generate_audio: false,
+      seed: 42,
+      frame_images: [
+        { type: 'image_url', image_url: { url: 'https://tos.example.test/first.jpg' }, frame_type: 'first_frame' },
+        { type: 'image_url', image_url: { url: 'https://tos.example.test/last.jpg' }, frame_type: 'last_frame' }
+      ]
+    });
+  });
+
+  it('downloads signed urls without sending Authorization and falls back from untrusted polling_url hosts', async () => {
+    const mp4 = Buffer.from('signed-mp4');
+    const seen: Array<{ url: string; auth: string | null; redirect?: RequestInit['redirect'] }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      seen.push({ url, auth: new Headers(init?.headers).get('authorization'), redirect: init?.redirect });
+      if (url === 'https://openrouter.example.test/api/v1/videos' && init?.method === 'POST') {
+        return jsonResponse({
+          id: 'job-sec-1',
+          polling_url: 'https://evil.attacker.test/api/v1/videos/job-sec-1',
+          status: 'pending'
+        }, 202);
+      }
+      if (url === 'https://openrouter.example.test/api/v1/videos/job-sec-1') {
+        return jsonResponse({
+          id: 'job-sec-1',
+          status: 'completed',
+          urls: ['https://cdn-signed.external.test/media/job-sec-1.mp4']
+        });
+      }
+      if (url === 'https://cdn-signed.external.test/media/job-sec-1.mp4') {
+        return new Response(mp4, { status: 200, headers: { 'content-type': 'application/octet-stream' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const adapter = new OpenRouterVideoAdapter(openRouterConfig, fetchImpl, {
+      pollIntervalMs: 1,
+      pollTimeoutMs: 500,
+      extractThumbnail: stubThumbnail,
+      retryPolicy: fastRetry,
+      pollRetryPolicy: fastRetry
+    });
+    const result = await adapter.generate({
+      model: model('meta/muse-video-2'),
+      endpointId: 'meta/muse-video-2',
+      prompt: 'security check',
+      params: { resolution: '720p', ratio: '16:9', duration: 5 },
+      references: []
+    });
+
+    assert.deepEqual(result.video.bytes, mp4);
+    assert.equal(seen.some((req) => req.url.includes('evil.attacker.test')), false, 'must never poll untrusted polling_url');
+    const signedReq = seen.find((req) => req.url === 'https://cdn-signed.external.test/media/job-sec-1.mp4');
+    assert.ok(signedReq);
+    assert.equal(signedReq.auth, null, 'must never send OpenRouter Bearer token to external signed URL');
+    assert.equal(signedReq.redirect, 'follow');
+  });
+
+  it('retries transient poll errors, supports refreshCompletedTask on cached regional polling_url, and surfaces failed jobs as VideoProviderError', async () => {
+    let pollAttempts = 0;
+    const polledUrls: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === 'https://openrouter.example.test/api/v1/videos' && init?.method === 'POST') {
+        return jsonResponse({
+          id: 'job-retry-1',
+          polling_url: 'https://us.openrouter.example.test/api/v1/videos/job-retry-1',
+          status: 'pending'
+        }, 202);
+      }
+      if (url === 'https://us.openrouter.example.test/api/v1/videos/job-retry-1') {
+        polledUrls.push(url);
+        pollAttempts += 1;
+        if (pollAttempts === 1) return jsonResponse({ error: { message: 'Temporary overload' } }, 503);
+        return jsonResponse({
+          id: 'job-retry-1',
+          status: 'completed',
+          unsigned_urls: [`https://us.openrouter.example.test/api/v1/videos/job-retry-1/content?index=0&v=${pollAttempts}`]
+        });
+      }
+      if (url.startsWith('https://us.openrouter.example.test/api/v1/videos/job-retry-1/content')) {
+        return new Response('gone', { status: 410 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const adapter = new OpenRouterVideoAdapter(openRouterConfig, fetchImpl, {
+      pollIntervalMs: 1,
+      pollTimeoutMs: 500,
+      extractThumbnail: stubThumbnail,
+      retryPolicy: fastRetry,
+      pollRetryPolicy: fastRetry
+    });
+    const completed = await adapter.generateTask({
+      model: model('meta/muse-video-2'),
+      endpointId: 'meta/muse-video-2',
+      prompt: 'retry test',
+      params: {},
+      references: []
+    });
+    assert.equal(pollAttempts, 2);
+    assert.equal(completed.videoSource.kind, 'url');
+    await assert.rejects(adapter.downloadVideo(completed), (err: unknown) => err instanceof HttpStatusError && err.status === 410);
+
+    const refreshed = await adapter.refreshCompletedTask('job-retry-1', 'meta/muse-video-2');
+    assert.equal(polledUrls.every((u) => u.startsWith('https://us.openrouter.example.test/')), true);
+    assert.equal(refreshed.videoSource.kind, 'url');
+    assert.match(refreshed.videoSource.url, /v=3$/);
+
+    const failingFetch: typeof fetch = async (input, init) => {
+      if (String(input).endsWith('/api/v1/videos') && init?.method === 'POST') {
+        return jsonResponse({ id: 'job-fail-1', polling_url: 'https://openrouter.example.test/api/v1/videos/job-fail-1', status: 'pending' }, 202);
+      }
+      return jsonResponse({
+        id: 'job-fail-1',
+        status: 'failed',
+        error: 'Safety policy rejected prompt (request_id: req_999) https://secret.example/x'
+      });
+    };
+    const failingAdapter = new OpenRouterVideoAdapter(openRouterConfig, failingFetch, {
+      pollIntervalMs: 1,
+      pollTimeoutMs: 500,
+      extractThumbnail: stubThumbnail,
+      pollRetryPolicy: fastRetry
+    });
+    await assert.rejects(
+      failingAdapter.generateTask({
+        model: model('meta/muse-video-2'),
+        endpointId: 'meta/muse-video-2',
+        prompt: 'blocked',
+        params: {},
+        references: []
+      }),
+      (err: unknown) => err instanceof VideoProviderError
+        && !err.publicMessage.includes('req_999')
+        && !err.publicMessage.includes('secret.example')
+        && err.publicMessage.includes('Safety policy rejected prompt')
+    );
+  });
+});
