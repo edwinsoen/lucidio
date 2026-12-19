@@ -322,7 +322,7 @@ models:
       resolutions: [480p, 720p]
       frameRates: [24]
       durationSeconds: { minimum: 4, maximum: 30, intelligent: -1 }
-      aspectRatios: [21:9, 16:9, 4:3, 1:1, 3:4, 9:16]
+      aspectRatios: [adaptive, 21:9, 16:9, 4:3, 1:1, 3:4, 9:16]
       videoFormat: mp4
       audio: true
       serviceTiers: [default]
@@ -336,7 +336,7 @@ models:
       - { name: safety_identifier, type: string, required: false, maxLength: 64 }
       - { name: priority, type: integer, required: false, minimum: 0, maximum: 9, default: 0 }
       - { name: resolution, type: string, required: false, enum: [480p, 720p], default: 720p }
-      - { name: ratio, type: string, required: false, enum: [21:9, 16:9, 4:3, 1:1, 3:4, 9:16], default: 16:9 }
+      - { name: ratio, type: string, required: false, enum: [adaptive, 21:9, 16:9, 4:3, 1:1, 3:4, 9:16], default: adaptive }
       - { name: duration, type: integer, required: false, minimum: 4, maximum: 30, default: 5, supportsIntelligent: -1 }
       - { name: watermark, type: boolean, required: false, default: false }
 

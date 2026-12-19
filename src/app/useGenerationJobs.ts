@@ -6,7 +6,7 @@ import { isImageAsset, isVideoAsset, storedMediaAssetPayload } from '../lib/gene
 import { modeLabel, modelById, supportsLocalReferenceUpload } from '../lib/modelCatalog';
 import { notifyGenerationComplete, requestGenerationNotificationPermission } from '../lib/notifications';
 import { recordUsage } from '../lib/usageMeter';
-import { defaultReferenceIntent, referenceIntentOptions } from '../lib/referenceIntents';
+import { defaultReferenceIntent, referenceIntentOptions, validateVideoReferenceCombination } from '../lib/referenceIntents';
 import { nextSequence, queuedGenerationFromControls, type StudioAction } from '../state/studioReducer';
 import type { GenerationEntry } from '../state/studioSelectors';
 import type { UiAction } from '../state/uiReducer';
@@ -181,6 +181,13 @@ export function useGenerationJobs({
             providerTask: generation.media.providerTask
           });
           referenceSelections.push({ generationId: generation.id, intent: selectedIntent });
+        }
+      }
+      if (snapshot.ctl.mode === 'video') {
+        const combinationError = validateVideoReferenceCombination(referenceSelections.map((selection) => selection.intent));
+        if (combinationError) {
+          dispatchUi({ type: 'api-status', apiStatus: combinationError });
+          return false;
         }
       }
       if (supportsLocalReferenceUpload(model) && snapshot.ctl.mode === 'image') {

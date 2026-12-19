@@ -26,8 +26,7 @@ export function referenceIntentOptions(model: ModelCatalogEntry | null, generati
   const hasPrimaryImage = isImageAsset(media);
   const hasThumbnailImage = isImageAsset(media.thumbnail);
   if (isVideoAsset(media) && supported.includes('source_video')) options.push('source_video');
-  if (hasPrimaryImage && supported.includes('first_frame')) options.push('first_frame');
-  for (const intent of ['last_frame', 'image_reference'] as const) {
+  for (const intent of ['first_frame', 'last_frame', 'image_reference'] as const) {
     if ((hasPrimaryImage || hasThumbnailImage) && supported.includes(intent)) options.push(intent);
   }
   return options;
@@ -35,4 +34,22 @@ export function referenceIntentOptions(model: ModelCatalogEntry | null, generati
 
 export function defaultReferenceIntent(model: ModelCatalogEntry | null, generation: Generation): VideoReferenceIntent | null {
   return referenceIntentOptions(model, generation)[0] ?? null;
+}
+
+export function validateVideoReferenceCombination(intents: VideoReferenceIntent[]): string | null {
+  const firstFrameCount = intents.filter((intent) => intent === 'first_frame').length;
+  const lastFrameCount = intents.filter((intent) => intent === 'last_frame').length;
+  const hasFrameIntent = firstFrameCount > 0 || lastFrameCount > 0;
+  const hasNonFrameIntent = intents.some((intent) => intent === 'image_reference' || intent === 'source_video');
+
+  if (firstFrameCount > 1 || lastFrameCount > 1) {
+    return 'Select at most one First frame and one Last frame reference.';
+  }
+  if (lastFrameCount > 0 && firstFrameCount === 0) {
+    return 'Last frame requires a First frame reference as well. Use First frame instead for a single starting frame.';
+  }
+  if (hasFrameIntent && hasNonFrameIntent) {
+    return 'First/Last frame references cannot be combined with Image reference or Source video.';
+  }
+  return null;
 }

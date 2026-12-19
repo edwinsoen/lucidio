@@ -120,6 +120,7 @@ textarea:focus, select:focus, .seed-box:focus-within, .param-number:focus { bord
 .rule { height: 1px; background: #21212a; }
 .chips { display: flex; gap: 6px; flex-wrap: wrap; }
 .chips button { min-width: 48px; height: 30px; padding: 0 11px; border-radius: 7px; cursor: pointer; font-size: 13.5px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--color-control); color: var(--color-text-muted); border: 1px solid var(--color-border-strong); }
+.chips button:disabled { opacity: .45; cursor: not-allowed; }
 .split { display: flex; gap: 12px; }
 .split .field { flex: 1; }
 .range-labels { display: flex; justify-content: space-between; color: var(--color-text-dim); font-size: 10.5px; margin-top: -4px; }

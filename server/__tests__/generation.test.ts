@@ -211,14 +211,37 @@ describe('request validation', () => {
     const videoMedia = { provider: 'byteplus-tos', key: videoKey, contentType: 'video/mp4', size: 2, createdAt: new Date().toISOString(), kind: 'video', role: 'primary' };
     const thumbnail = { provider: 'byteplus-tos', key: createGenerationObjectKey('generations', 'job_123', 'thumb_ref', 'image/jpeg'), contentType: 'image/jpeg', size: 1, createdAt: new Date().toISOString(), kind: 'image', role: 'thumbnail' };
 
+    const seedance25 = catalog.models.find((model) => model.id === 'dreamina-seedance-2-5-260628');
+    assert(seedance25, 'expected Dreamina Seedance 2.5 to be present in the catalog');
+    assert(seedance25.capabilities.aspectRatios?.includes('adaptive'));
+    const seedance25FirstFrame = validateGenerateRequest(videoPayload({
+      modelId: seedance25.id,
+      ratio: '16:9',
+      res: '720p',
+      references: [{ id: 'g1v', intent: 'first_frame', media: videoMedia, thumbnail }]
+    }), catalog);
+    assert.equal(seedance25FirstFrame.providerParams.ratio, 'adaptive');
+
     assert.equal(validateGenerateRequest(videoPayload({ references: [{ id: 'g1', intent: 'first_frame', media: imageMedia }] }), catalog).references[0]?.intent, 'first_frame');
+    assert.equal(validateGenerateRequest(videoPayload({ references: [{ id: 'g1v', intent: 'first_frame', media: videoMedia, thumbnail }] }), catalog).references[0]?.intent, 'first_frame');
     assert.equal(validateGenerateRequest(videoPayload({ references: [{ id: 'g2', intent: 'source_video', media: videoMedia }] }), catalog).references[0]?.intent, 'source_video');
-    assert.equal(validateGenerateRequest(videoPayload({ references: [{ id: 'g2b', intent: 'last_frame', media: videoMedia, thumbnail }] }), catalog).references[0]?.intent, 'last_frame');
+    assert.deepEqual(
+      validateGenerateRequest(videoPayload({
+        references: [
+          { id: 'g2a', intent: 'first_frame', media: imageMedia },
+          { id: 'g2b', intent: 'last_frame', media: videoMedia, thumbnail }
+        ]
+      }), catalog).references.map((reference) => reference.intent),
+      ['first_frame', 'last_frame']
+    );
 
     assert.throws(() => validateGenerateRequest(videoPayload({ references: [{ id: 'g3', media: imageMedia }] }), catalog), /Invalid reference intent/);
     assert.throws(() => validateGenerateRequest(videoPayload({ references: [{ id: 'g4', intent: 'source_video', media: imageMedia }] }), catalog), /Invalid reference media/);
-    assert.throws(() => validateGenerateRequest(videoPayload({ references: [{ id: 'g4b', intent: 'first_frame', media: videoMedia, thumbnail }] }), catalog), /Invalid reference media/);
-    assert.throws(() => validateGenerateRequest(videoPayload({ references: [{ id: 'g4c', intent: 'first_frame', media: thumbnail }] }), catalog), /Invalid reference media/);
+    assert.throws(() => validateGenerateRequest(videoPayload({ references: [{ id: 'g4b', intent: 'first_frame', media: videoMedia }] }), catalog), /Invalid reference media/);
+    assert.throws(() => validateGenerateRequest(videoPayload({ references: [{ id: 'g4d', intent: 'last_frame', media: videoMedia, thumbnail }] }), catalog), /Last frame requires a first frame/);
+    assert.throws(() => validateGenerateRequest(videoPayload({ references: [{ id: 'g4e', intent: 'first_frame', media: imageMedia }, { id: 'g4f', intent: 'source_video', media: videoMedia }] }), catalog), /Incompatible reference combination/);
+    assert.throws(() => validateGenerateRequest(videoPayload({ references: [{ id: 'g4g', intent: 'first_frame', media: imageMedia }, { id: 'g4h', intent: 'image_reference', media: imageMedia }] }), catalog), /Incompatible reference combination/);
+    assert.throws(() => validateGenerateRequest(videoPayload({ references: [{ id: 'g4i', intent: 'first_frame', media: imageMedia }, { id: 'g4j', intent: 'first_frame', media: videoMedia, thumbnail }] }), catalog), /Invalid reference combination/);
     assert.throws(() => validateGenerateRequest(videoPayload({ references: [{ id: 'g5', intent: 'audio_reference', media: imageMedia }] }), catalog), /Unsupported reference intent/);
     assert.throws(() => validateGenerateRequest(videoPayload({ references: [{ id: 'g6', intent: 'image_reference', media: imageMedia, url: 'https://example.test/raw.png' }] }), catalog), /Invalid references/);
     assert.throws(() => validateGenerateRequest(videoPayload({ params: { return_last_frame: false } }), catalog), /Last-frame thumbnail/);
@@ -316,10 +339,11 @@ describe('adapter error context', () => {
       model: videoModel,
       endpointId: 'endpoint-video',
       prompt: 'motion',
-      params: { resolution: '720p', return_last_frame: true },
+      params: { resolution: '720p', ratio: '16:9', return_last_frame: true },
       references: [
         { generationId: 'g1', intent: 'first_frame', url: 'https://signed.example/image.png', contentType: 'image/png', kind: 'image' },
-        { generationId: 'g2', intent: 'source_video', url: 'https://signed.example/video.mp4', contentType: 'video/mp4', kind: 'video' }
+        { generationId: 'g2', intent: 'source_video', url: 'https://signed.example/video.mp4', contentType: 'video/mp4', kind: 'video' },
+        { generationId: 'g3', intent: 'image_reference', url: 'https://signed.example/ref.jpg', contentType: 'image/jpeg', kind: 'image' }
       ]
     });
     assert.equal(result.video.contentType, 'video/mp4');
@@ -327,11 +351,13 @@ describe('adapter error context', () => {
     assert.equal(result.providerTask.taskId, 'task-1');
     const createBody = requests.find((request) => request.method === 'POST')?.body;
     assert.equal(createBody?.model, 'endpoint-video');
+    assert.equal(createBody?.ratio, 'adaptive');
     assert.equal(createBody?.return_last_frame, true);
     assert.deepEqual(createBody?.content, [
       { type: 'text', text: 'motion' },
       { type: 'image_url', image_url: { url: 'https://signed.example/image.png' }, role: 'first_frame' },
-      { type: 'video_url', video_url: { url: 'https://signed.example/video.mp4' }, role: 'reference_video' }
+      { type: 'video_url', video_url: { url: 'https://signed.example/video.mp4' }, role: 'reference_video' },
+      { type: 'image_url', image_url: { url: 'https://signed.example/ref.jpg' }, role: 'reference_image' }
     ]);
   });
 
@@ -932,7 +958,7 @@ describe('generation routes', () => {
     await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
   });
 
-  it('presigns source video and last-frame thumbnail references for video jobs', async () => {
+  it('presigns source video, first-frame, and image-reference thumbnail assets for video jobs', async () => {
     const routeCalls: string[] = [];
     const videoKey = createGenerationObjectKey('generations', 'job_123', 'video_ref', 'video/mp4');
     const thumbnailKey = createGenerationObjectKey('generations', 'job_123', 'last_frame_ref', 'image/jpeg');
@@ -965,30 +991,46 @@ describe('generation routes', () => {
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
-    const response = await fetch(`http://127.0.0.1:${address.port}/api/generate`, {
+    const omniResponse = await fetch(`http://127.0.0.1:${address.port}/api/generate`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(videoPayload({
         references: [
           { id: 'video-source', intent: 'source_video', media: videoMedia, thumbnail },
-          { id: 'video-last-frame', intent: 'last_frame', media: videoMedia, thumbnail }
+          { id: 'video-image-ref', intent: 'image_reference', media: videoMedia, thumbnail }
         ],
         referenceSelections: [
           { generationId: 'video-source', intent: 'source_video' },
-          { generationId: 'video-last-frame', intent: 'last_frame' }
+          { generationId: 'video-image-ref', intent: 'image_reference' }
         ]
       }))
     });
-    assert.equal(response.status, 202);
-    const accepted = await response.json() as { jobId: string };
+    assert.equal(omniResponse.status, 202);
+    const omniAccepted = await omniResponse.json() as { jobId: string };
     for (let i = 0; i < 20 && !routeCalls.some((call) => call.startsWith('video-refs:')); i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
     assert(routeCalls.includes(`presign:primary:video/mp4:${videoKey}`));
     assert(routeCalls.includes(`presign:thumbnail:image/jpeg:${thumbnailKey}`));
-    const references = routeCalls.find((call) => call.startsWith('video-refs:')) ?? '';
-    assert(references.includes(`source_video:https://signed.example.test/${videoKey}`));
-    assert(references.includes(`last_frame:https://signed.example.test/${thumbnailKey}`));
-    const status = await (await fetch(`http://127.0.0.1:${address.port}/api/generate/${accepted.jobId}/status`)).json() as { status: string };
-    assert.equal(status.status, 'complete');
+    const omniReferences = routeCalls.find((call) => call.startsWith('video-refs:')) ?? '';
+    assert(omniReferences.includes(`source_video:https://signed.example.test/${videoKey}`));
+    assert(omniReferences.includes(`image_reference:https://signed.example.test/${thumbnailKey}`));
+    const omniStatus = await (await fetch(`http://127.0.0.1:${address.port}/api/generate/${omniAccepted.jobId}/status`)).json() as { status: string };
+    assert.equal(omniStatus.status, 'complete');
+
+    const firstFrameResponse = await fetch(`http://127.0.0.1:${address.port}/api/generate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(videoPayload({
+        references: [{ id: 'video-first-frame', intent: 'first_frame', media: videoMedia, thumbnail }],
+        referenceSelections: [{ generationId: 'video-first-frame', intent: 'first_frame' }]
+      }))
+    });
+    assert.equal(firstFrameResponse.status, 202);
+    const firstFrameAccepted = await firstFrameResponse.json() as { jobId: string };
+    for (let i = 0; i < 20 && routeCalls.filter((call) => call.startsWith('video-refs:')).length < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+    const firstFrameReferences = routeCalls.filter((call) => call.startsWith('video-refs:'))[1] ?? '';
+    assert.equal(firstFrameReferences, `video-refs:first_frame:https://signed.example.test/${thumbnailKey}`);
+    const firstFrameStatus = await (await fetch(`http://127.0.0.1:${address.port}/api/generate/${firstFrameAccepted.jobId}/status`)).json() as { status: string };
+    assert.equal(firstFrameStatus.status, 'complete');
     await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
   });
 

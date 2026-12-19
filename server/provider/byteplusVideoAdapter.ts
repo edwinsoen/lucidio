@@ -77,8 +77,10 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
   }
 
   private async createTask(input: VideoGenerationInput): Promise<TaskSnapshot> {
+    const hasFrameReference = input.references.some((reference) => reference.intent === 'first_frame' || reference.intent === 'last_frame');
     const body: Record<string, unknown> = {
       ...input.params,
+      ...(hasFrameReference ? { ratio: 'adaptive' } : {}),
       model: input.endpointId,
       content: buildContent(input.prompt, input.references),
       return_last_frame: true
@@ -203,6 +205,7 @@ function referenceContent(reference: VideoReferenceInput): Record<string, unknow
   if (reference.intent === 'source_video') return { type: 'video_url', video_url: { url: reference.url }, role: 'reference_video' };
   if (reference.intent === 'sample_task') return { type: 'sample_task', task_id: reference.providerTask?.taskId, role: 'sample_task' };
   if (reference.intent === 'audio_reference') return { type: 'audio_url', audio_url: { url: reference.url }, role: 'audio_reference' };
+  if (reference.intent === 'image_reference') return { type: 'image_url', image_url: { url: reference.url }, role: 'reference_image' };
   return { type: 'image_url', image_url: { url: reference.url }, role: reference.intent };
 }
 

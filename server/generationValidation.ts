@@ -104,6 +104,11 @@ function validateVideoRequest(raw: Record<string, unknown>, model: ModelCatalogE
   if (seed !== undefined && parameter(model, 'seed')) setCanonicalParameter(providerParams, model, 'seed', validateCatalogParamValue(parameter(model, 'seed')!, seed));
 
   const references = validateReferences(raw.references, model, 'video', mediaKeyPrefix);
+  // BytePlus first-frame and first-and-last-frame generation require ratio=adaptive
+  // because output dimensions follow the first-frame image.
+  if (model.provider !== 'gemini' && references.some((reference) => reference.intent === 'first_frame' || reference.intent === 'last_frame')) {
+    providerParams.ratio = 'adaptive';
+  }
   return {
     request: baseRequest(raw, 'video', model.id, prompt, ratio, res, params, references),
     model,
@@ -258,7 +263,7 @@ function validateImageReferences(value: unknown[], model: ModelCatalogEntry, med
 
 function validateVideoReferences(value: unknown[], model: ModelCatalogEntry, mediaKeyPrefix: string): ReferenceMedia[] {
   const supported = supportedReferenceIntentsForModel(model);
-  return value.map((item, index) => {
+  const references = value.map((item, index) => {
     const label = `references[${index}]`;
     const ref = referenceRecord(item, label);
     const id = stringValue(ref.id, `${label}.id`);
@@ -271,22 +276,36 @@ function validateVideoReferences(value: unknown[], model: ModelCatalogEntry, med
 
     if (intent === 'source_video') {
       if (!isVideoContentType(media.contentType)) throw new RequestValidationError('Invalid reference media', `${label}.media must be a video/mp4 source for source_video.`);
-    } else if (intent === 'first_frame') {
-      if (!isPrimaryImageAsset(media)) throw new RequestValidationError('Invalid reference media', `${label}.media must be primary image media for first_frame; returned video thumbnails cannot be used as first-frame provenance.`);
     } else if (intent === 'audio_reference') {
       throw new RequestValidationError('Unsupported reference intent', 'audio_reference is reserved until Lucidio has existing audio media support.');
     } else if (intent === 'sample_task') {
       if (!providerTask) throw new RequestValidationError('Invalid reference media', `${label}.providerTask is required for sample_task references.`);
       throw new RequestValidationError('Unsupported reference intent', 'sample_task references are not enabled for this first video pass.');
     } else {
-      // last_frame may use the returned last-frame thumbnail from a Lucidio video.
-      // image_reference may use either primary image media or a video thumbnail as a generic visual reference.
+      // first_frame, last_frame, and image_reference may use either primary image media or a video's returned thumbnail.
       const imageAsset = isImageContentType(media.contentType) ? media : thumbnail;
       if (!imageAsset || !isImageContentType(imageAsset.contentType)) throw new RequestValidationError('Invalid reference media', `${label} must include image media for ${intent}.`);
     }
 
     return { id, intent, media, thumbnail, providerTask };
   });
+
+  const firstFrameCount = references.filter((reference) => reference.intent === 'first_frame').length;
+  const lastFrameCount = references.filter((reference) => reference.intent === 'last_frame').length;
+  const hasFrameIntent = firstFrameCount > 0 || lastFrameCount > 0;
+  const hasNonFrameIntent = references.some((reference) => reference.intent === 'image_reference' || reference.intent === 'source_video');
+
+  if (firstFrameCount > 1 || lastFrameCount > 1) {
+    throw new RequestValidationError('Invalid reference combination', 'At most one first_frame and one last_frame reference can be selected.');
+  }
+  if (lastFrameCount > 0 && firstFrameCount === 0) {
+    throw new RequestValidationError('Last frame requires a first frame', 'A last_frame reference must be paired with a first_frame reference.');
+  }
+  if (hasFrameIntent && hasNonFrameIntent) {
+    throw new RequestValidationError('Incompatible reference combination', 'first_frame and last_frame references cannot be combined with image_reference or source_video references.');
+  }
+
+  return references;
 }
 
 function validateMediaAsset(value: unknown, label: string, mediaKeyPrefix: string): StoredMediaAsset {
@@ -367,10 +386,6 @@ function setCanonicalParameter(params: Record<string, CatalogValue>, model: Mode
   const param = parameter(model, name);
   if (!param) return;
   params[name] = validateCatalogParamValue(param, value);
-}
-
-function isPrimaryImageAsset(media: StoredMediaAsset): boolean {
-  return isImageContentType(media.contentType) && media.kind === 'image' && media.role === 'primary';
 }
 
 function syntheticDuration(model: ModelCatalogEntry): ParameterDescriptor {
