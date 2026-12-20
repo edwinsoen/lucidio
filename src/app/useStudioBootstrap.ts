@@ -9,17 +9,40 @@ import type { UiAction } from '../state/uiReducer';
 export function useStudioBootstrap({
   state,
   hydrated,
+  isAuthorized,
+  onAuthFailure,
   dispatchStudio,
   dispatchUi
 }: {
   state: AppState;
   hydrated: boolean;
+  isAuthorized: boolean;
+  onAuthFailure: (error: unknown) => boolean;
   dispatchStudio: React.Dispatch<StudioAction>;
   dispatchUi: React.Dispatch<UiAction>;
 }) {
   const [modelCatalog, setModelCatalog] = useState<ModelCatalog | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
+    loadState().then((stored) => {
+      if (cancelled) return;
+      const restored = stored?.version === 1 ? normalizeStoredState(stored) : buildDefaultState();
+      dispatchStudio({ type: 'hydrate', state: restored });
+      dispatchUi({ type: 'hydrate' });
+    }).catch(() => {
+      if (cancelled) return;
+      dispatchUi({ type: 'hydrate' });
+    });
+    return () => { cancelled = true; };
+  }, [dispatchStudio, dispatchUi]);
+
+  useEffect(() => {
+    if (!isAuthorized) {
+      setModelCatalog(null);
+      return;
+    }
+
     let cancelled = false;
     let hasUsableCatalog = false;
     let catalogFailed = false;
@@ -40,31 +63,29 @@ export function useStudioBootstrap({
         void saveModelCatalogCache(cache).catch(() => undefined);
       } catch (error) {
         if (cancelled) return;
+        if (onAuthFailure(error)) {
+          setModelCatalog(null);
+          return;
+        }
         catalogFailed = true;
         const message = error instanceof Error ? error.message : 'unknown error';
         dispatchUi({ type: 'api-status', apiStatus: hasCache ? `Using cached model catalog; refresh failed (${message})` : `Model catalog unavailable; generation disabled (${message})` });
       }
     }
 
-    Promise.all([loadState(), loadModelCatalogCache()]).then(([stored, cached]) => {
+    loadModelCatalogCache().then((cached) => {
       if (cancelled) return;
-      const restored = stored?.version === 1 ? normalizeStoredState(stored) : buildDefaultState();
       const cacheUsable = Boolean(cached?.catalog?.models?.length);
       if (cacheUsable && cached) {
         hasUsableCatalog = true;
         setModelCatalog(cached.catalog);
-        dispatchStudio({ type: 'hydrate', state: restored });
         dispatchStudio({ type: 'normalize-for-catalog', catalog: cached.catalog });
-        dispatchUi({ type: 'hydrate' });
         void refreshCatalog(true);
       } else {
-        dispatchStudio({ type: 'hydrate', state: restored });
-        dispatchUi({ type: 'hydrate' });
         void refreshCatalog(false);
       }
     }).catch(() => {
       if (cancelled) return;
-      dispatchUi({ type: 'hydrate' });
       void refreshCatalog(false);
     });
 
@@ -77,7 +98,7 @@ export function useStudioBootstrap({
       window.removeEventListener('focus', refreshOnFocus);
       window.clearInterval(refreshInterval);
     };
-  }, [dispatchStudio, dispatchUi]);
+  }, [isAuthorized, onAuthFailure, dispatchStudio, dispatchUi]);
 
   const stateRef = useRef(state);
   stateRef.current = state;

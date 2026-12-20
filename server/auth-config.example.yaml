@@ -1,0 +1,26 @@
+# Copy to server/auth-config.local.yaml for local development, or mount a config file
+# and set LUCIDIO_AUTH_CONFIG=/path/to/auth-config.yaml in container deployments (e.g. BytePlus).
+#
+# Required environment variables (never place secrets in this file):
+#   GOOGLE_OAUTH_CLIENT_ID
+#   GOOGLE_OAUTH_CLIENT_SECRET
+#   LUCIDIO_AUTH_SESSION_SECRET   (random secret, >= 32 chars, shared across container replicas)
+auth:
+  # Browser-facing origin used for the Google OAuth callback URL
+  # (${publicOrigin}/api/auth/google/callback) and mutating request Origin checks.
+  # Overridable via LUCIDIO_PUBLIC_ORIGIN.
+  # Local dev (Vite proxy): http://localhost:5188
+  # Production (BytePlus HTTPS ingress): https://lucidio.example.com
+  publicOrigin: http://localhost:5188
+
+  # Express 'trust proxy' setting behind a load balancer / reverse proxy.
+  # Set to 1 (single ALB/ingress hop) or true in BytePlus containers; false locally.
+  # Overridable via LUCIDIO_TRUST_PROXY.
+  trustProxy: false
+
+  # Case-insensitive list of verified Google account emails permitted to access /api/*.
+  # Checked at sign-in and re-checked on every authenticated API request.
+  allowlist:
+    emails:
+      - alice@example.com
+      - bob@example.com

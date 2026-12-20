@@ -45,6 +45,7 @@ import {
   withRetry,
   type RetryPolicy
 } from './retry.js';
+import { createAuthHandler, type AuthOptions } from './auth.js';
 import { BytePlusTosStorageAdapter } from './storage/byteplusTosStorage.js';
 import type { ObjectStorageAdapter } from './storage/storageAdapter.js';
 
@@ -59,6 +60,7 @@ type GenerationModality = 'image' | 'video';
 export interface AppDependencies {
   catalog?: ModelCatalog;
   config?: ProviderConfig;
+  auth?: AuthOptions;
   imageAdapter?: ImageGenerationAdapter;
   videoAdapter?: VideoGenerationAdapter;
   videoPreprocessor?: VideoPreprocessor;
@@ -101,9 +103,11 @@ function supportedModelsResponse(catalog: ModelCatalog, config: ProviderConfig):
 
 export function createApp(deps: AppDependencies = {}) {
   const app = express();
+  const logger = deps.logger ?? console;
+  const auth = createAuthHandler({ logger, production: deps.production, ...deps.auth });
+  app.set('trust proxy', auth.resolveTrustProxy());
   app.use(express.json({ limit: '1mb' }));
   const jobs = deps.jobStore ?? new JobStore();
-  const logger = deps.logger ?? console;
   const videoPreprocessor = deps.videoPreprocessor ?? defaultVideoPreprocessor;
   const postGenRetryPolicy = deps.retryPolicy ?? DEFAULT_POST_GEN_RETRY_POLICY;
   const mediaRetryPolicy = deps.mediaRetryPolicy ?? DEFAULT_MEDIA_RETRY_POLICY;
@@ -155,6 +159,14 @@ export function createApp(deps: AppDependencies = {}) {
     }
   }
 
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
+  });
+
+  auth.mountRoutes(app);
+  app.use('/api', auth.requireAuth);
+
   app.get('/api/models', (_req, res) => {
     try {
       res.json(supportedModelsResponse(catalog(), config()));
@@ -163,12 +175,6 @@ export function createApp(deps: AppDependencies = {}) {
       res.status(500).json(catalogErrorResponse(error));
     }
   });
-
-  app.post('/api/auth/login', (req, res) => {
-    res.json({ ok: true, user: { initials: 'AN', name: req.body?.name || 'Anonymous' }, token: 'noop-local-token' });
-  });
-
-  app.post('/api/auth/logout', (_req, res) => { res.json({ ok: true }); });
 
   app.post('/api/references/upload', express.raw({
     type: [...UPLOADABLE_IMAGE_CONTENT_TYPES, ...UPLOADABLE_AUDIO_CONTENT_TYPES],

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { Plus, Volume2, X } from 'lucide-react';
+import { LogIn, Plus, Volume2, X } from 'lucide-react';
 import type { Generation, GenerationControls, GenerationReferenceSelection, ModelCatalog, ModelCatalogEntry, OutputMode, UploadedReference, VideoReferenceIntent } from '../types';
 import { api } from '../lib/api';
+import type { AuthState } from '../app/useAuth';
 import { mediaUrlFromCache, type MediaUrlCache, type ResolveMediaUrl } from '../app/useMediaUrls';
 import { fmtDur, palStyle } from '../lib/data';
 import {
@@ -25,7 +26,7 @@ import { referenceIntentLabel, referenceIntentOptions, resolveReferenceIntent } 
 import { useRecoveringMediaUrl } from '../lib/useRecoveringMediaUrl';
 import { AdvancedParamField, DurationControl, SelectOrText, Toggle } from './controls';
 
-export function Sidebar({ catalog, controls, currentModel, references, uploadedReferences, uploadingReference, referenceSelections, mediaUrls, apiStatus, canGenerate, generating, composerOpen, onCloseComposer, onSetMode, onControls, onReferenceIntent, onRemoveRef, onUploadReference, onRemoveUploadedReference, onGenerate, onResolveMediaUrl }: {
+export function Sidebar({ catalog, controls, currentModel, references, uploadedReferences, uploadingReference, referenceSelections, mediaUrls, apiStatus, auth, canGenerate, generating, composerOpen, onCloseComposer, onSetMode, onControls, onReferenceIntent, onRemoveRef, onUploadReference, onRemoveUploadedReference, onGenerate, onResolveMediaUrl }: {
   catalog: ModelCatalog | null;
   controls: GenerationControls;
   currentModel: ModelCatalogEntry | null;
@@ -35,6 +36,7 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
   referenceSelections: GenerationReferenceSelection[];
   mediaUrls: MediaUrlCache;
   apiStatus: string;
+  auth: Pick<AuthState, 'status' | 'isAuthorized' | 'authError' | 'signIn' | 'handleAuthFailure'>;
   canGenerate: boolean;
   generating: boolean;
   composerOpen: boolean;
@@ -119,12 +121,25 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
     }
   }
 
+  const showAuthGate = auth.status === 'unauthenticated' || auth.status === 'misconfigured';
+
   return (
     <aside className={`sidebar ${composerOpen ? 'composer-open' : ''}`}>
       <div className="composer-head"><strong>Create</strong><button onClick={onCloseComposer} aria-label="Close create form"><X size={18} strokeWidth={2.2} /></button></div>
       <div className="sidebar-scroll">
+        {showAuthGate && (
+          <section className={`sidebar-auth-gate ${auth.authError ? 'has-error' : ''}`} role="status">
+            <p>{auth.authError || 'Sign in with an allowlisted Google account to load models and generate.'}</p>
+            {auth.status === 'unauthenticated' && (
+              <button type="button" className="sidebar-auth-button" onClick={auth.signIn}>
+                <LogIn size={14} strokeWidth={2.2} />
+                <span>Sign in with Google</span>
+              </button>
+            )}
+          </section>
+        )}
         <section className="field"><div className="label-row"><span>Output</span></div><div className="segment"><button className={!isVideo ? 'selected' : ''} disabled={!imageModels.length} onClick={() => onSetMode('image')}>Image</button><button className={isVideo ? 'selected' : ''} disabled={!videoModels.length} title={videoModels.length ? 'Generate video with configured video models' : 'No configured video models available'} onClick={() => onSetMode('video')}>Video</button></div></section>
-        <section className="field"><label>Model</label>{modelOptions.length ? <SelectOrText value={controls.modelId} options={modelOptions.map((model) => model.id)} labelFor={(id) => modelOptions.find((model) => model.id === id)?.displayName ?? String(id)} onChange={(modelId) => onControls({ modelId })} /> : <div className="empty-ref">No {modeLabel(controls.mode).toLowerCase()} models available.</div>}</section>
+        <section className="field"><label>Model</label>{modelOptions.length ? <SelectOrText value={controls.modelId} options={modelOptions.map((model) => model.id)} labelFor={(id) => modelOptions.find((model) => model.id === id)?.displayName ?? String(id)} onChange={(modelId) => onControls({ modelId })} /> : <div className="empty-ref">{showAuthGate ? 'Sign in with Google to load available models.' : auth.status === 'loading' ? 'Checking session…' : `No ${modeLabel(controls.mode).toLowerCase()} models available.`}</div>}</section>
         {taskParam?.enum && taskParam.enum.length > 0 && (
           <section className="field">
             <div className="label-row"><label>Task</label></div>
@@ -209,6 +224,8 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
                 <UploadedReferenceThumb
                   key={reference.id}
                   reference={reference}
+                  isAuthorized={auth.isAuthorized}
+                  onAuthFailure={auth.handleAuthFailure}
                   tagBadge={uploadedTags.get(reference.id)}
                   onRemove={onRemoveUploadedReference}
                 />
@@ -233,7 +250,7 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
                 aria-label={canUploadImage ? 'Choose local reference image' : 'Choose local audio reference'}
                 onChange={(event) => { const file = event.target.files?.[0]; if (file) onUploadReference(file); event.target.value = ''; }}
               />
-              <button type="button" className="add-local-reference" disabled={uploadingReference} onClick={() => fileInputRef.current?.click()}>
+              <button type="button" className="add-local-reference" disabled={!auth.isAuthorized || uploadingReference} onClick={() => fileInputRef.current?.click()}>
                 <Plus size={15} />
                 {uploadingReference ? 'Uploading reference…' : canUploadImage ? 'Add from device' : 'Add audio (WAV/MP3)'}
               </button>
@@ -274,20 +291,25 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
   );
 }
 
-function UploadedReferenceThumb({ reference, tagBadge, onRemove }: { reference: UploadedReference; tagBadge?: string; onRemove: (id: string) => void }) {
+function UploadedReferenceThumb({ reference, isAuthorized, onAuthFailure, tagBadge, onRemove }: { reference: UploadedReference; isAuthorized: boolean; onAuthFailure: (error: unknown) => boolean; tagBadge?: string; onRemove: (id: string) => void }) {
   const isAudio = isAudioAsset(reference.media);
   const [url, setUrl] = useState<string>();
   useEffect(() => {
-    if (isAudio) return;
+    if (isAudio || !isAuthorized) {
+      setUrl(undefined);
+      return;
+    }
     let cancelled = false;
     let objectUrl: string | undefined;
     void api.thumbnail({ key: reference.media.key, contentType: reference.media.contentType }).then((blob) => {
       if (cancelled) return;
       objectUrl = URL.createObjectURL(blob);
       setUrl(objectUrl);
-    }).catch(() => undefined);
+    }).catch((error) => {
+      if (!cancelled) onAuthFailure(error);
+    });
     return () => { cancelled = true; if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [isAudio, reference.media.key, reference.media.contentType]);
+  }, [isAudio, isAuthorized, onAuthFailure, reference.media.key, reference.media.contentType]);
   return (
     <div className="ref-item">
       <div className={isAudio ? 'ref-thumb ref-audio-tile' : 'ref-thumb'}>

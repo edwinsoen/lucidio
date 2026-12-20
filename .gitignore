@@ -35,5 +35,6 @@ Thumbs.db
 .idea/
 .vscode/
 
-# Local provider credentials/config
+# Local provider and auth credentials/config
 server/provider-config.local.yaml
+server/auth-config.local.yaml

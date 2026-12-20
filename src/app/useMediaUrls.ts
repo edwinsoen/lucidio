@@ -21,9 +21,15 @@ export function mediaUrlFromCache(cache: MediaUrlCache, key: string, now = Date.
   return isUsable(entry, now) ? entry.url : undefined;
 }
 
-export function useMediaUrls(dispatchUi: React.Dispatch<UiAction>) {
+export function useMediaUrls(
+  dispatchUi: React.Dispatch<UiAction>,
+  isAuthorized = true,
+  onAuthFailure: (error: unknown) => boolean = () => false
+) {
   const [mediaUrls, setMediaUrls] = useState<MediaUrlCache>({});
   const mediaUrlsRef = useRef<MediaUrlCache>({});
+  const isAuthorizedRef = useRef(isAuthorized);
+  isAuthorizedRef.current = isAuthorized;
   const objectUrlsRef = useRef(new Map<string, string>());
   const inflightRequestsRef = useRef(new Map<string, Promise<string | null>>());
   const expiryTimersRef = useRef(new Map<string, number>());
@@ -34,6 +40,20 @@ export function useMediaUrls(dispatchUi: React.Dispatch<UiAction>) {
     for (const timer of expiryTimersRef.current.values()) window.clearTimeout(timer);
     expiryTimersRef.current.clear();
   }, []);
+
+  useEffect(() => {
+    if (isAuthorized) return;
+    for (const timer of expiryTimersRef.current.values()) window.clearTimeout(timer);
+    expiryTimersRef.current.clear();
+    setMediaUrls((current) => {
+      const next: MediaUrlCache = {};
+      for (const [key, entry] of Object.entries(current)) {
+        if (!entry.expiresAt) next[key] = entry;
+      }
+      mediaUrlsRef.current = next;
+      return next;
+    });
+  }, [isAuthorized]);
 
   const setCacheEntry = useCallback((cacheKey: string, entry: MediaUrlCache[string]) => {
     const previousTimer = expiryTimersRef.current.get(cacheKey);
@@ -85,15 +105,24 @@ export function useMediaUrls(dispatchUi: React.Dispatch<UiAction>) {
             setCacheEntry(cacheKey, { url, key: asset.key, role, purpose: 'thumbnail' });
             return url;
           }
+          if (!isAuthorized) return null;
           const blob = await withClientRetry(() => api.thumbnail({ key: asset.key, contentType: asset.contentType, assetRole: role }));
+          if (!isAuthorizedRef.current) return null;
           void writeCachedThumbnail(asset, blob).catch(() => undefined);
           const url = rememberObjectUrl(cacheKey, blob);
           setCacheEntry(cacheKey, { url, key: asset.key, role, purpose: 'thumbnail' });
           return url;
-        } catch {
-          const signed = await withClientRetry(() => api.presign({ key: asset.key, purpose: 'preview', filename: generationFilename(generation), contentType: asset.contentType, assetRole: role }));
-          setCacheEntry(cacheKey, { url: signed.url, expiresAt: signed.expiresAt, key: asset.key, role, purpose: 'thumbnail' });
-          return signed.url;
+        } catch (error) {
+          if (onAuthFailure(error) || !isAuthorizedRef.current) return null;
+          try {
+            const signed = await withClientRetry(() => api.presign({ key: asset.key, purpose: 'preview', filename: generationFilename(generation), contentType: asset.contentType, assetRole: role }));
+            if (!isAuthorizedRef.current) return null;
+            setCacheEntry(cacheKey, { url: signed.url, expiresAt: signed.expiresAt, key: asset.key, role, purpose: 'thumbnail' });
+            return signed.url;
+          } catch (presignError) {
+            if (onAuthFailure(presignError)) return null;
+            throw presignError;
+          }
         } finally {
           inflightRequestsRef.current.delete(cacheKey);
         }
@@ -101,6 +130,7 @@ export function useMediaUrls(dispatchUi: React.Dispatch<UiAction>) {
       inflightRequestsRef.current.set(cacheKey, request);
       return request;
     }
+    if (!isAuthorized) return null;
     if (!force && purpose === 'preview' && cached?.key === asset.key && isUsable(cached)) return cached.url;
     if (purpose === 'preview') {
       const existing = inflightRequestsRef.current.get(cacheKey);
@@ -109,18 +139,26 @@ export function useMediaUrls(dispatchUi: React.Dispatch<UiAction>) {
     const request = (async () => {
       try {
         const signed = await withClientRetry(() => api.presign({ key: asset.key, purpose, filename: generationFilename(generation), contentType: asset.contentType, assetRole: role }));
+        if (!isAuthorizedRef.current) return null;
         if (purpose === 'preview') setCacheEntry(cacheKey, { url: signed.url, expiresAt: signed.expiresAt, key: asset.key, role, purpose: 'preview' });
         return signed.url;
+      } catch (error) {
+        if (onAuthFailure(error)) return null;
+        throw error;
       } finally {
         if (purpose === 'preview') inflightRequestsRef.current.delete(cacheKey);
       }
     })();
     if (purpose === 'preview') inflightRequestsRef.current.set(cacheKey, request);
     return request;
-  }, [rememberObjectUrl, setCacheEntry]);
+  }, [isAuthorized, onAuthFailure, rememberObjectUrl, setCacheEntry]);
 
   const download = useCallback(async (generation: Generation) => {
     dispatchUi({ type: 'api-status', apiStatus: '' });
+    if (!isAuthorized) {
+      dispatchUi({ type: 'api-status', apiStatus: 'Sign in with Google to download media.' });
+      return;
+    }
     if (generation.media) {
       try {
         const url = await ensureMediaUrl(generation, 'download');
@@ -134,12 +172,13 @@ export function useMediaUrls(dispatchUi: React.Dispatch<UiAction>) {
         link.remove();
         return;
       } catch (error) {
+        if (onAuthFailure(error)) return;
         dispatchUi({ type: 'api-status', apiStatus: `Download failed (${error instanceof Error ? error.message : 'unknown error'})` });
         return;
       }
     }
     dispatchUi({ type: 'api-status', apiStatus: 'No object-storage media is available for this generation.' });
-  }, [dispatchUi, ensureMediaUrl]);
+  }, [dispatchUi, ensureMediaUrl, isAuthorized, onAuthFailure]);
 
   return { mediaUrls, ensureMediaUrl, download };
 }
