@@ -1,0 +1,634 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import ffmpegStatic from 'ffmpeg-static';
+import { loadModelCatalog } from '../modelCatalog.js';
+import { VideoProviderError } from './videoAdapter.js';
+import {
+  createVideoPreprocessor,
+  hasValidAudioMagicBytes,
+  InvalidMediaError,
+  parseFfmpegProbeOutput,
+  parseFramecrcVideoBounds,
+  probeMedia
+} from './videoPreprocessing.js';
+
+const catalog = loadModelCatalog();
+const museModel = catalog.models.find((entry) => entry.id === 'meta/muse-video-2')!;
+const museSpec = museModel.capabilities.extensionInput!;
+
+function resolveFfmpegBinary(): string | null {
+  const staticPath = ffmpegStatic as unknown as string | null;
+  if (staticPath && fs.existsSync(staticPath)) return staticPath;
+  const probe = spawnSync('which', ['ffmpeg'], { encoding: 'utf8' });
+  const sysPath = probe.status === 0 ? probe.stdout.trim() : '';
+  return sysPath && fs.existsSync(sysPath) ? sysPath : null;
+}
+
+const ffmpegBinary = resolveFfmpegBinary();
+
+function synthMedia(args: string[], ext: string): Buffer {
+  assert.ok(ffmpegBinary, 'ffmpeg binary is required for media synthesis test');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lucidio-test-synth-'));
+  const outPath = path.join(dir, `fixture.${ext}`);
+  try {
+    const res = spawnSync(ffmpegBinary, ['-nostdin', '-loglevel', 'error', '-y', ...args, outPath], { encoding: 'utf8' });
+    assert.equal(res.status, 0, `ffmpeg fixture generation failed: ${res.stderr}`);
+    return fs.readFileSync(outPath);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe('videoPreprocessing parsers & validators', () => {
+  it('parses ffmpeg stderr output for container, video, audio, pixFmt, SAR, fps/tbr (including k-suffix), and primary-stream rotation metadata', () => {
+    const sample = `
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
+  Metadata:
+    comment         : displaymatrix: rotation of 180.00 degrees
+  Duration: 00:00:14.25, start: 0.000000, bitrate: 1500 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709), 1920x1080 [SAR 1:1 DAR 16:9], 1400 kb/s, 23.98 fps, 23.98 tbr, 24000 tbn (default)
+    Metadata:
+      rotate          : 90
+    Side data:
+      displaymatrix: rotation of -90.00 degrees
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 128 kb/s (default)
+  Stream #0:2: Video: mjpeg, yuvj420p, 300x300 (attached pic)
+    Metadata:
+      rotate          : 180
+`;
+    const parsed = parseFfmpegProbeOutput(sample);
+    assert.equal(parsed.durationSeconds, 14.25);
+    assert.deepEqual(parsed.containerFormats, ['mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2']);
+    assert.equal(parsed.hasVideo, true);
+    assert.equal(parsed.hasAudio, true);
+    assert.equal(parsed.videoCodec, 'h264');
+    assert.equal(parsed.pixFmt, 'yuv420p');
+    assert.equal(parsed.width, 1920);
+    assert.equal(parsed.height, 1080);
+    assert.equal(parsed.sar, '1:1');
+    assert.equal(parsed.fps, 23.98);
+    assert.equal(parsed.tbr, 23.98);
+    assert.equal(parsed.rotationDegrees, 270);
+    assert.equal(parsed.audioCodec, 'aac');
+
+    const vfrSample = `
+Input #0, mov,mp4, from 'vfr.mp4':
+  Duration: 00:00:06.00, start: 0.000000
+  Stream #0:0: Video: h264, yuv420p, 1280x720 [SAR 1:1 DAR 16:9], 24 fps, 90k tbr, 90k tbn
+`;
+    const parsedVfr = parseFfmpegProbeOutput(vfrSample);
+    assert.equal(parsedVfr.fps, 24);
+    assert.equal(parsedVfr.tbr, 90000);
+  });
+
+  it('parses exact video stream bounds from framecrc output including B-frame reordering and blank PTS columns', () => {
+    const sample = `
+#tb 0: 1/12288
+0,      -1024,          0,      512,     8962, 0x93e00110
+0,      46592,      48640,      512,      656, 0xac5f4bd9, F=0x0
+0,      47616,      48128,      512,      262, 0x948b7da9, F=0x0
+`;
+    assert.deepEqual(parseFramecrcVideoBounds(sample), { startSeconds: 0, endSeconds: 4, durationSeconds: 4 });
+    const blankPtsSample = `
+#tb 0: 1/12288
+0,      46080,           ,      512,      100, 0x01
+0,      46592,      46592,      512,      100, 0x02
+`;
+    const blankBounds = parseFramecrcVideoBounds(blankPtsSample);
+    assert.ok(blankBounds && Math.abs(blankBounds.durationSeconds - 1024 / 12288) < 1e-9);
+    const editListSample = `
+#tb 0: 1/1000000
+0,   -2000000,   -2000000,    41667,      807, 0xda763a95, F=0x5
+0,     -41667,     -41667,    41667,       11, 0x0df903ad, F=0x4
+0,          0,          0,    41667,       11, 0x099302cc, F=0x0
+0,    4958333,    4958333,    41667,       11, 0x0df303ac, F=0x0
+`;
+    assert.deepEqual(parseFramecrcVideoBounds(editListSample), { startSeconds: 0, endSeconds: 5, durationSeconds: 5 });
+    const allDiscardedSample = `
+#tb 0: 1/1000000
+0,   -1000000,   -1000000,    41667,      807, 0xda763a95, F=0x5
+`;
+    assert.deepEqual(parseFramecrcVideoBounds(allDiscardedSample), { startSeconds: 0, endSeconds: 0, durationSeconds: 0 });
+    assert.equal(parseFramecrcVideoBounds('no header'), null);
+  });
+
+  it('ignores attached album-art streams and non-primary stream rotation when probing media', () => {
+    const sample = `
+Input #0, mp3, from 'voice.mp3':
+  Duration: 00:00:08.40, start: 0.025057, bitrate: 128 kb/s
+  Stream #0:0: Audio: mp3, 44100 Hz, stereo, fltp, 128 kb/s
+  Stream #0:1: Video: mjpeg (Baseline), yuvj420p(pc), 300x300, 90k tbr, 90k tbn (attached pic)
+    Metadata:
+      rotate          : 90
+`;
+    const parsed = parseFfmpegProbeOutput(sample);
+    assert.deepEqual(parsed.containerFormats, ['mp3']);
+    assert.equal(parsed.hasAudio, true);
+    assert.equal(parsed.hasVideo, false);
+    assert.equal(parsed.rotationDegrees, undefined);
+    assert.equal(parsed.durationSeconds, 8.4);
+
+    const secondaryRotated = `
+Input #0, mov,mp4, from 'clip.mp4':
+  Duration: 00:00:06.00, start: 0.000000
+  Stream #0:0: Video: h264, yuv420p, 1280x720 [SAR 1:1 DAR 16:9], 24 fps, 24 tbr
+  Stream #0:1: Video: mjpeg, yuvj420p, 320x180 (attached pic)
+    Side data:
+      displaymatrix: rotation of -90.00 degrees
+`;
+    const parsedSecondary = parseFfmpegProbeOutput(secondaryRotated);
+    assert.equal(parsedSecondary.rotationDegrees, 0);
+  });
+
+  it('validates WAV and MP3 magic bytes', () => {
+    assert.equal(hasValidAudioMagicBytes(Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt '), 'audio/wav'), true);
+    assert.equal(hasValidAudioMagicBytes(Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00'), 'audio/mpeg'), true);
+    assert.equal(hasValidAudioMagicBytes(Buffer.from([0xff, 0xfb, 0x90, 0x00]), 'audio/mpeg'), true);
+    assert.equal(hasValidAudioMagicBytes(Buffer.from('not-audio-data'), 'audio/wav'), false);
+    assert.equal(hasValidAudioMagicBytes(Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt '), 'audio/mpeg'), false);
+  });
+});
+
+describe('videoPreprocessing with ffmpeg', { skip: !ffmpegBinary }, () => {
+  const preprocessor = createVideoPreprocessor({ ffmpegPath: ffmpegBinary });
+  const probe = (bytes: Buffer, ext: string) => probeMedia(bytes, ext, { ffmpegPath: ffmpegBinary });
+
+  it('trims an 8s 1080p 30fps video to a 5s 1280x720 24fps zero-rotation MP4 in tail_5s mode and extracts WAV audio in one pass', async () => {
+    const sourceMp4 = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1920x1080:rate=30:duration=8',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=8',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest'
+    ], 'mp4');
+
+    const prepared = await preprocessor.prepareExtensionSourceVideo({
+      bytes: sourceMp4,
+      sourceMode: 'tail_5s',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName,
+      sourceAudio: 'optional'
+    });
+
+    assert.equal(prepared.normalized, true);
+    assert.ok(prepared.bytes && prepared.bytes.length > 0);
+
+    const outProbe = await probe(prepared.bytes!, 'mp4');
+    assert.equal(outProbe.width, 1280);
+    assert.equal(outProbe.height, 720);
+    assert.equal(outProbe.sar, '1:1');
+    assert.equal(outProbe.fps, 24);
+    assert.equal(outProbe.rotationDegrees, 0);
+    assert.equal(outProbe.hasAudio, true);
+    assert.ok(outProbe.durationSeconds >= 4.5 && outProbe.durationSeconds <= 5.5, `expected ~5s tail, got ${outProbe.durationSeconds}`);
+
+    assert.ok(prepared.sourceAudio);
+    assert.equal(prepared.sourceAudio!.contentType, 'audio/wav');
+    assert.equal(hasValidAudioMagicBytes(prepared.sourceAudio!.bytes, 'audio/wav'), true);
+    const wavProbe = await probe(prepared.sourceAudio!.bytes, 'wav');
+    assert.equal(wavProbe.hasAudio, true);
+    assert.ok(wavProbe.durationSeconds >= 7.5 && wavProbe.durationSeconds <= 8.5);
+  });
+
+  it('passes through an already-conforming 720p 24fps H.264 clip in full_video mode without re-encoding', async () => {
+    const conformingMp4 = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=24:duration=5',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=5',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest'
+    ], 'mp4');
+
+    const prepared = await preprocessor.prepareExtensionSourceVideo({
+      bytes: conformingMp4,
+      sourceMode: 'full_video',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+
+    assert.equal(prepared.normalized, false);
+    assert.equal(prepared.bytes, undefined);
+  });
+
+  it('normalizes rotated, anamorphic (SAR 2:1), and 23.976fps clips to 1280x720 SAR 1:1 24fps zero-rotation', async () => {
+    const baseMp4 = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=24:duration=5',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p'
+    ], 'mp4');
+    const rotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lucidio-test-rot-'));
+    let rotatedMp4: Buffer;
+    try {
+      const basePath = path.join(rotDir, 'base.mp4');
+      const rotPath = path.join(rotDir, 'rot.mp4');
+      fs.writeFileSync(basePath, baseMp4);
+      const rotRes = spawnSync(ffmpegBinary!, [
+        '-nostdin', '-loglevel', 'error', '-y',
+        '-noautorotate', '-display_rotation', '90',
+        '-i', basePath, '-c:v', 'copy', rotPath
+      ], { encoding: 'utf8' });
+      assert.equal(rotRes.status, 0, `failed to write rotated fixture: ${rotRes.stderr}`);
+      rotatedMp4 = fs.readFileSync(rotPath);
+    } finally {
+      fs.rmSync(rotDir, { recursive: true, force: true });
+    }
+    const rawRotProbe = await probe(rotatedMp4, 'mp4');
+    assert.equal(rawRotProbe.rotationDegrees, 90);
+
+    const prepRotated = await preprocessor.prepareExtensionSourceVideo({
+      bytes: rotatedMp4,
+      sourceMode: 'full_video',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(prepRotated.normalized, true);
+    const rotProbe = await probe(prepRotated.bytes!, 'mp4');
+    assert.equal(rotProbe.width, 1280);
+    assert.equal(rotProbe.height, 720);
+    assert.equal(rotProbe.sar, '1:1');
+    assert.equal(rotProbe.rotationDegrees, 0);
+
+    const anamorphicMp4 = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=24:duration=5',
+      '-vf', 'setsar=2/1',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p'
+    ], 'mp4');
+    const rawAnaProbe = await probe(anamorphicMp4, 'mp4');
+    assert.equal(rawAnaProbe.sar, '2:1');
+    const prepAnamorphic = await preprocessor.prepareExtensionSourceVideo({
+      bytes: anamorphicMp4,
+      sourceMode: 'full_video',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(prepAnamorphic.normalized, true);
+    const anaProbe = await probe(prepAnamorphic.bytes!, 'mp4');
+    assert.equal(anaProbe.width, 1280);
+    assert.equal(anaProbe.height, 720);
+    assert.equal(anaProbe.sar, '1:1');
+
+    const ntscMp4 = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=24000/1001:duration=5',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p'
+    ], 'mp4');
+    const prepNtsc = await preprocessor.prepareExtensionSourceVideo({
+      bytes: ntscMp4,
+      sourceMode: 'full_video',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(prepNtsc.normalized, true);
+    const ntscProbe = await probe(prepNtsc.bytes!, 'mp4');
+    assert.equal(ntscProbe.fps, 24);
+  });
+
+  it('uses actual video stream duration when trailing audio exceeds video length', async () => {
+    // 5.0s video + 7.0s audio: tail_5s must keep full 5.0s video (not seek 2s in and emit 3.0s video),
+    // cap output MP4 to ~5s, and extract the full ~7s source audio WAV.
+    const trail5v7a = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=24:duration=5',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=7',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac'
+    ], 'mp4');
+    const prep5v7a = await preprocessor.prepareExtensionSourceVideo({
+      bytes: trail5v7a,
+      sourceMode: 'tail_5s',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName,
+      sourceAudio: 'required'
+    });
+    assert.equal(prep5v7a.normalized, true);
+    const out5v7a = await probe(prep5v7a.bytes!, 'mp4');
+    assert.ok(out5v7a.durationSeconds >= 4.8 && out5v7a.durationSeconds <= 5.2, `expected ~5s output, got ${out5v7a.durationSeconds}`);
+    const outFrames = spawnSync(ffmpegBinary!, ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-map', '0:V:0', '-c', 'copy', '-f', 'framecrc', '-'], {
+      input: prep5v7a.bytes!,
+      encoding: 'utf8'
+    });
+    const outVidDur = parseFramecrcVideoBounds(outFrames.stdout)?.durationSeconds ?? null;
+    assert.ok(outVidDur !== null && outVidDur >= 4.8 && outVidDur <= 5.2, `expected ~5s video stream, got ${outVidDur}`);
+    assert.ok(prep5v7a.sourceAudio);
+    const fullWavProbe = await probe(prep5v7a.sourceAudio!.bytes, 'wav');
+    assert.ok(fullWavProbe.durationSeconds >= 6.8 && fullWavProbe.durationSeconds <= 7.2);
+
+    const lastFrameRgb = (mp4Bytes: Buffer): [number, number, number] => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lucidio-test-rgb-'));
+      try {
+        const p = path.join(dir, 'clip.mp4');
+        fs.writeFileSync(p, mp4Bytes);
+        const res = spawnSync(ffmpegBinary!, [
+          '-nostdin', '-loglevel', 'error', '-sseof', '-0.1', '-i', p,
+          '-vframes', '1', '-vf', 'scale=16:9', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'
+        ]);
+        assert.equal(res.status, 0, res.stderr?.toString());
+        return [res.stdout[0], res.stdout[1], res.stdout[2]];
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    // Delayed video PTS (2..10s: 6s red + 2s blue) + 10s audio (0..10s): tail_5s must keep the final blue frames, not drop them.
+    const delayed8s = synthMedia([
+      '-f', 'lavfi', '-i', 'color=c=red:s=320x180:r=24:d=6',
+      '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=24:d=2',
+      '-f', 'lavfi', '-i', 'sine=f=440:d=10',
+      '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0,setpts=PTS+2/TB[v]',
+      '-map', '[v]', '-map', '2:a', '-fps_mode', 'passthrough',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac'
+    ], 'mp4');
+    const prepDelayed8s = await preprocessor.prepareExtensionSourceVideo({
+      bytes: delayed8s,
+      sourceMode: 'tail_5s',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(prepDelayed8s.normalized, true);
+    const [r8, g8, b8] = lastFrameRgb(prepDelayed8s.bytes!);
+    assert.ok(b8 > 200 && r8 < 40 && g8 < 40, `expected blue final frame for 8s delayed clip, got RGB(${r8},${g8},${b8})`);
+
+    // Delayed 4.5s video (2..6.5s: 2.5s red + 2s blue) + 6.5s audio (0..6.5s): tail_5s must keep all 4.5s ending on blue.
+    const delayed45s = synthMedia([
+      '-f', 'lavfi', '-i', 'color=c=red:s=320x180:r=24:d=2.5',
+      '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=24:d=2',
+      '-f', 'lavfi', '-i', 'sine=f=440:d=6.5',
+      '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0,setpts=PTS+2/TB[v]',
+      '-map', '[v]', '-map', '2:a', '-fps_mode', 'passthrough',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac'
+    ], 'mp4');
+    const prepDelayed45s = await preprocessor.prepareExtensionSourceVideo({
+      bytes: delayed45s,
+      sourceMode: 'tail_5s',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(prepDelayed45s.normalized, true);
+    const [r45, g45, b45] = lastFrameRgb(prepDelayed45s.bytes!);
+    assert.ok(b45 > 200 && r45 < 40 && g45 < 40, `expected blue final frame for 4.5s delayed clip, got RGB(${r45},${g45},${b45})`);
+
+    // 3.0s video + 5.0s audio: must be rejected despite 5.0s container duration.
+    const trail3v5a = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=24:duration=3',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=5',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac'
+    ], 'mp4');
+    await assert.rejects(
+      preprocessor.prepareExtensionSourceVideo({
+        bytes: trail3v5a,
+        sourceMode: 'full_video',
+        targetRatio: '16:9',
+        spec: museSpec,
+        modelName: museModel.displayName
+      }),
+      (err: unknown) => err instanceof VideoProviderError && /requires at least 4s/.test(err.publicMessage)
+    );
+    await assert.rejects(
+      preprocessor.prepareExtensionSourceVideo({
+        bytes: trail3v5a,
+        sourceMode: 'tail_5s',
+        targetRatio: '16:9',
+        spec: museSpec,
+        modelName: museModel.displayName
+      }),
+      (err: unknown) => err instanceof VideoProviderError && /requires at least 4s/.test(err.publicMessage)
+    );
+
+    // Exact 4.0s video + 6.0s audio: must NOT be falsely rejected at the 4s boundary.
+    const trail4v6a = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=24:duration=4',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=6',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac'
+    ], 'mp4');
+    const prep4v6a = await preprocessor.prepareExtensionSourceVideo({
+      bytes: trail4v6a,
+      sourceMode: 'full_video',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(prep4v6a.normalized, false);
+
+    // Edit-list discarding first 2s of a 4.5s track leaves only 2.5s playable video (must fail fast as <4s).
+    const editListTooShort = synthMedia([
+      '-f', 'lavfi', '-i', 'color=c=red:s=320x180:r=24:d=2.5',
+      '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=24:d=2',
+      '-f', 'lavfi', '-i', 'sine=f=440:d=6.5',
+      '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0,setpts=PTS-2/TB[v]',
+      '-map', '[v]', '-map', '2:a', '-fps_mode', 'passthrough',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac'
+    ], 'mp4');
+    await assert.rejects(
+      preprocessor.prepareExtensionSourceVideo({
+        bytes: editListTooShort,
+        sourceMode: 'tail_5s',
+        targetRatio: '16:9',
+        spec: museSpec,
+        modelName: museModel.displayName
+      }),
+      (err: unknown) => err instanceof VideoProviderError && /Source video is 2\.\d{2}s; Muse Video 2 requires at least 4s/.test(err.publicMessage)
+    );
+
+    // Edit-list discarding first 2s of a 7s track leaves 5.0s playable video + 7s audio (must normalize cleanly to ~5s).
+    const editList5s = synthMedia([
+      '-f', 'lavfi', '-i', 'color=c=red:s=320x180:r=24:d=5',
+      '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=24:d=2',
+      '-f', 'lavfi', '-i', 'sine=f=440:d=7',
+      '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0,setpts=PTS-2/TB[v]',
+      '-map', '[v]', '-map', '2:a', '-fps_mode', 'passthrough',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac'
+    ], 'mp4');
+    const prepEditList5s = await preprocessor.prepareExtensionSourceVideo({
+      bytes: editList5s,
+      sourceMode: 'tail_5s',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(prepEditList5s.normalized, true);
+    const outEdit5s = await probe(prepEditList5s.bytes!, 'mp4');
+    assert.ok(outEdit5s.durationSeconds >= 4.8 && outEdit5s.durationSeconds <= 5.2, `expected ~5s edit-list output, got ${outEdit5s.durationSeconds}`);
+
+    // Silent 5.0s video with sourceAudio: 'required' fails fast with VideoProviderError
+    const silent5s = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=24:duration=5',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p'
+    ], 'mp4');
+    await assert.rejects(
+      preprocessor.prepareExtensionSourceVideo({
+        bytes: silent5s,
+        sourceMode: 'tail_5s',
+        targetRatio: '16:9',
+        spec: museSpec,
+        modelName: museModel.displayName,
+        sourceAudio: 'required'
+      }),
+      (err: unknown) => err instanceof VideoProviderError && /no audio track.*@Audio1/i.test(err.publicMessage)
+    );
+  });
+
+  it('rejects >30s clips in full_video mode and trims >30s clips to 5s in tail_5s mode', async () => {
+    const longMp4 = synthMedia([
+      '-f', 'lavfi', '-i', 'color=c=black:size=320x180:rate=24:duration=31',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p'
+    ], 'mp4');
+
+    await assert.rejects(
+      preprocessor.prepareExtensionSourceVideo({
+        bytes: longMp4,
+        sourceMode: 'full_video',
+        targetRatio: '16:9',
+        spec: museSpec,
+        modelName: museModel.displayName
+      }),
+      (err: unknown) => err instanceof VideoProviderError && /30s limit/.test(err.publicMessage)
+    );
+
+    const trimmed = await preprocessor.prepareExtensionSourceVideo({
+      bytes: longMp4,
+      sourceMode: 'tail_5s',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(trimmed.normalized, true);
+    const tailProbe = await probe(trimmed.bytes!, 'mp4');
+    assert.ok(tailProbe.durationSeconds >= 4.5 && tailProbe.durationSeconds <= 5.5, `expected ~5s tail, got ${tailProbe.durationSeconds}`);
+  });
+
+  it('rejects clips shorter than 4s, skips optional silent source audio, enforces maxAudioBytes, and transcodes non-AAC audio', async () => {
+    const tooShortMp4 = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=24:duration=2',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p'
+    ], 'mp4');
+
+    await assert.rejects(
+      preprocessor.prepareExtensionSourceVideo({
+        bytes: tooShortMp4,
+        sourceMode: 'tail_5s',
+        targetRatio: '16:9',
+        spec: museSpec,
+        modelName: museModel.displayName
+      }),
+      (err: unknown) => err instanceof VideoProviderError && /requires at least 4s/.test(err.publicMessage)
+    );
+
+    await assert.rejects(
+      preprocessor.extractVideoAudioWav({ bytes: tooShortMp4 }),
+      (err: unknown) => err instanceof VideoProviderError && /does not contain an audio track/.test(err.publicMessage)
+    );
+
+    // Silent 5s video with sourceAudio: 'optional' succeeds with sourceAudio === undefined
+    const silent5s = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=24:duration=5',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p'
+    ], 'mp4');
+    const silentOptional = await preprocessor.prepareExtensionSourceVideo({
+      bytes: silent5s,
+      sourceMode: 'full_video',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName,
+      sourceAudio: 'optional'
+    });
+    assert.equal(silentOptional.normalized, false);
+    assert.equal(silentOptional.sourceAudio, undefined);
+
+    // Non-AAC audio in otherwise conforming MP4 must transcode to AAC rather than pass through
+    const mp3InMp4 = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=24:duration=5',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=5',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a', 'libmp3lame', '-shortest'
+    ], 'mp4');
+    const normMp3Audio = await preprocessor.prepareExtensionSourceVideo({
+      bytes: mp3InMp4,
+      sourceMode: 'full_video',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(normMp3Audio.normalized, true);
+    const normMp3Probe = await probe(normMp3Audio.bytes!, 'mp4');
+    assert.equal(normMp3Probe.audioCodec, 'aac');
+
+    // maxAudioBytes rejects oversized WAV extraction before buffering full output into memory
+    await assert.rejects(
+      preprocessor.extractVideoAudioWav({ bytes: mp3InMp4, maxAudioBytes: 50_000 }),
+      (err: unknown) => err instanceof VideoProviderError && /128 MiB/.test(err.publicMessage)
+    );
+
+    // Clip whose audio stream (1s, ~176 KiB WAV) is shorter than its container (6s, ~1.06 MiB if estimated
+    // from container duration) must NOT be falsely rejected when the extracted WAV fits maxAudioBytes.
+    const shortAudioInLongVideo = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=24:duration=6',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac'
+    ], 'mp4');
+    const shortExtracted = await preprocessor.extractVideoAudioWav({ bytes: shortAudioInLongVideo, maxAudioBytes: 300_000 });
+    assert.ok(shortExtracted.bytes.length > 0 && shortExtracted.bytes.length <= 300_000);
+    await assert.rejects(
+      preprocessor.prepareExtensionSourceVideo({
+        bytes: mp3InMp4,
+        sourceMode: 'tail_5s',
+        targetRatio: '16:9',
+        spec: museSpec,
+        modelName: museModel.displayName,
+        sourceAudio: 'optional',
+        maxAudioBytes: 50_000
+      }),
+      (err: unknown) => err instanceof VideoProviderError && /128 MiB/.test(err.publicMessage)
+    );
+  });
+
+  it('validates real WAV and MP3 uploads and rejects spoofed audio bytes including AAC ADTS as audio/mpeg', async () => {
+    const wav = synthMedia(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=3', '-acodec', 'pcm_s16le'], 'wav');
+    const validatedWav = await preprocessor.validateUploadedAudio(wav, 'audio/wav');
+    assert.ok(validatedWav.durationSeconds >= 2.8 && validatedWav.durationSeconds <= 3.2);
+
+    const mp3 = synthMedia(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=3', '-c:a', 'libmp3lame'], 'mp3');
+    const validatedMp3 = await preprocessor.validateUploadedAudio(mp3, 'audio/mpeg');
+    assert.ok(validatedMp3.durationSeconds >= 2.8 && validatedMp3.durationSeconds <= 3.2);
+
+    const aacAdts = synthMedia(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=3', '-c:a', 'aac', '-f', 'adts'], 'aac');
+    await assert.rejects(
+      preprocessor.validateUploadedAudio(aacAdts, 'audio/mpeg'),
+      (err: unknown) => err instanceof InvalidMediaError
+    );
+
+    const mp3InWav = synthMedia(['-f', 'lavfi', '-i', 'sine=frequency=440:duration=3', '-c:a', 'libmp3lame', '-f', 'wav'], 'wav');
+    await assert.rejects(
+      preprocessor.validateUploadedAudio(mp3InWav, 'audio/wav'),
+      (err: unknown) => err instanceof InvalidMediaError
+    );
+
+    await assert.rejects(
+      preprocessor.validateUploadedAudio(Buffer.from('not a wav file'), 'audio/wav'),
+      (err: unknown) => err instanceof InvalidMediaError && /do not match declared audio\/wav/.test(err.message)
+    );
+  });
+
+  it('aborts an active ffmpeg run cleanly when AbortSignal fires', async () => {
+    const sourceMp4 = synthMedia([
+      '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=24:duration=6',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p'
+    ], 'mp4');
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error('cancelled by test')), 25);
+    await assert.rejects(
+      preprocessor.prepareExtensionSourceVideo({
+        bytes: sourceMp4,
+        sourceMode: 'tail_5s',
+        targetRatio: '16:9',
+        spec: museSpec,
+        modelName: museModel.displayName,
+        signal: controller.signal
+      }),
+      /cancelled/i
+    );
+  });
+});

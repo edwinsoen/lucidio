@@ -2,14 +2,14 @@ import { useCallback, useEffect, useRef } from 'react';
 import type { AppState, Generation, GenerationReferenceSelection, ModelCatalog, ReferenceMedia } from '../types';
 import { api, type GenerateStatusResponse } from '../lib/api';
 import { PALS } from '../lib/data';
-import { isImageAsset, isVideoAsset, postGenerationStageProgressLabel, storedMediaAssetPayload } from '../lib/generationMedia';
-import { modeLabel, modelById, supportsLocalReferenceUpload } from '../lib/modelCatalog';
+import { isAudioAsset, isImageAsset, isVideoAsset, MAX_TOTAL_AUDIO_REFERENCE_BYTES, postGenerationStageProgressLabel, storedMediaAssetPayload } from '../lib/generationMedia';
+import { modeLabel, modelById, resolveExtensionOptions, supportsAudioReference, supportsLocalReferenceUpload } from '../lib/modelCatalog';
 import { notifyGenerationComplete, requestGenerationNotificationPermission } from '../lib/notifications';
 import { recordUsage } from '../lib/usageMeter';
-import { defaultReferenceIntent, referenceIntentOptions, validateVideoReferenceCombination } from '../lib/referenceIntents';
+import { defaultReferenceIntent, referenceIntentOptions, resolveReferenceIntent, validateVideoReferenceCombination } from '../lib/referenceIntents';
 import { ClientHttpError } from '../lib/retry';
 import { nextSequence, queuedGenerationFromControls, type StudioAction } from '../state/studioReducer';
-import type { GenerationEntry } from '../state/studioSelectors';
+import { scopedUploadedReferences, type GenerationEntry } from '../state/studioSelectors';
 import type { UiAction } from '../state/uiReducer';
 
 const RECONNECT_BASE_MS = 1_000;
@@ -305,7 +305,8 @@ export function useGenerationJobs({
           dispatchUi({ type: 'api-status', apiStatus: 'Selected references must be completed object-storage media.' });
           return false;
         }
-        const selectedIntent = snapshot.referenceSelections?.find((selection) => selection.generationId === id)?.intent ?? defaultReferenceIntent(model, generation);
+        const storedIntent = snapshot.referenceSelections?.find((selection) => selection.generationId === id)?.intent;
+        const selectedIntent = resolveReferenceIntent(model, generation, storedIntent);
         const options = referenceIntentOptions(model, generation);
         if (snapshot.ctl.mode === 'image') {
           if (!isImageAsset(generation.media)) {
@@ -329,25 +330,60 @@ export function useGenerationJobs({
           referenceSelections.push({ generationId: generation.id, intent: selectedIntent });
         }
       }
+      const scopedUploads = scopedUploadedReferences(snapshot.uploadedReferences, snapshot.activeProjectId, snapshot.activeSceneId);
+      if (supportsLocalReferenceUpload(model) && snapshot.ctl.mode === 'image') {
+        for (const reference of scopedUploads) {
+          if (!isImageAsset(reference.media)) continue;
+          references.push({ id: reference.id, intent: 'image_reference', media: storedMediaAssetPayload(reference.media) });
+        }
+      }
+      let uploadedAudioBytes = 0;
+      if (supportsAudioReference(model) && snapshot.ctl.mode === 'video') {
+        for (const reference of scopedUploads) {
+          if (!isAudioAsset(reference.media)) continue;
+          uploadedAudioBytes += reference.media.size ?? 0;
+          references.push({ id: reference.id, intent: 'audio_reference', media: storedMediaAssetPayload(reference.media) });
+        }
+      }
+      const resolvedExtension = resolveExtensionOptions(model, snapshot.ctl);
       if (snapshot.ctl.mode === 'video') {
-        const combinationError = validateVideoReferenceCombination(referenceSelections.map((selection) => selection.intent));
+        const combinationError = validateVideoReferenceCombination(
+          references.map((reference) => reference.intent).filter((intent): intent is NonNullable<typeof intent> => Boolean(intent)),
+          {
+            task: resolvedExtension ? 'extend' : snapshot.ctl.params.task,
+            maxReferenceImages: model.capabilities.maxReferenceImages,
+            maxReferenceVideos: model.capabilities.maxReferenceVideos,
+            maxReferenceAudios: model.capabilities.maxReferenceAudios,
+            includeSourceAudio: Boolean(resolvedExtension?.includeSourceAudio),
+            modelName: model.displayName
+          }
+        );
         if (combinationError) {
           dispatchUi({ type: 'api-status', apiStatus: combinationError });
           return false;
         }
-      }
-      if (supportsLocalReferenceUpload(model) && snapshot.ctl.mode === 'image') {
-        for (const reference of snapshot.uploadedReferences ?? []) {
-          if (reference.projectId !== snapshot.activeProjectId) continue;
-          if (reference.sceneId && reference.sceneId !== snapshot.activeSceneId) continue;
-          references.push({ id: reference.id, intent: 'image_reference', media: storedMediaAssetPayload(reference.media) });
+        if (uploadedAudioBytes > MAX_TOTAL_AUDIO_REFERENCE_BYTES) {
+          dispatchUi({ type: 'api-status', apiStatus: 'Total audio reference size exceeds the 128 MiB limit.' });
+          return false;
+        }
+        if (resolvedExtension && model.family === 'muse' && /(?<![A-Za-z0-9_])@Video\d+\b/i.test(snapshot.ctl.prompt)) {
+          dispatchUi({ type: 'api-status', apiStatus: 'Muse Video 2 extend mode does not accept @Video1 tags. Refer to "the previous video" instead.' });
+          return false;
         }
       }
       if (staleReferenceIds.length) dispatchStudio({ type: 'prune-references' });
-      const response = await api.generate({ ...snapshot.ctl, references, referenceSelections, projectId: snapshot.activeProjectId, sceneId: snapshot.activeSceneId });
+      const { extension: _ctlExtension, ...baseCtl } = snapshot.ctl;
+      const response = await api.generate({
+        ...baseCtl,
+        ...(resolvedExtension ? { extension: resolvedExtension } : {}),
+        references,
+        referenceSelections,
+        projectId: snapshot.activeProjectId,
+        sceneId: snapshot.activeSceneId
+      });
       const seq = Math.max(nextSequence(snapshot), lastSequence.current + 1);
       lastSequence.current = seq;
-      const generation = queuedGenerationFromControls(snapshot, response.jobId, seq, Math.floor(Math.random() * PALS.length), new Date().toISOString());
+      const generation = queuedGenerationFromControls(snapshot, response.jobId, seq, Math.floor(Math.random() * PALS.length), new Date().toISOString(), resolvedExtension);
       if (!generation) return false;
       dispatchStudio({ type: 'insert-generation', generation, seq, projectId: snapshot.activeProjectId, sceneId: snapshot.activeSceneId });
       resumedJobs.current.add(response.jobId);

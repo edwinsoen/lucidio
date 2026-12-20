@@ -81,7 +81,7 @@ const PERMANENT_ERROR_PATTERNS = [
   /does not match object key/i,
   /invalid media key/i,
   /unsupported (?:image|media) content type/i,
-  /did not include a content-type header/i,
+  /did not include a (?:valid )?content-(?:type|length) header/i,
   /ffmpeg-static binary path is unavailable/i,
   /cancelled/i,
   /canceled/i

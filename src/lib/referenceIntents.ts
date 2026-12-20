@@ -25,7 +25,10 @@ export function referenceIntentOptions(model: ModelCatalogEntry | null, generati
   const options: VideoReferenceIntent[] = [];
   const hasPrimaryImage = isImageAsset(media);
   const hasThumbnailImage = isImageAsset(media.thumbnail);
-  if (isVideoAsset(media) && supported.includes('source_video')) options.push('source_video');
+  if (isVideoAsset(media)) {
+    if (supported.includes('source_video')) options.push('source_video');
+    if (supported.includes('audio_reference')) options.push('audio_reference');
+  }
   for (const intent of ['first_frame', 'last_frame', 'image_reference'] as const) {
     if ((hasPrimaryImage || hasThumbnailImage) && supported.includes(intent)) options.push(intent);
   }
@@ -50,6 +53,8 @@ export interface VideoReferenceValidationContext {
   task?: unknown;
   maxReferenceImages?: number;
   maxReferenceVideos?: number;
+  maxReferenceAudios?: number;
+  includeSourceAudio?: boolean;
   modelName?: string;
 }
 
@@ -61,8 +66,9 @@ export function validateVideoReferenceCombination(
   const lastFrameCount = intents.filter((intent) => intent === 'last_frame').length;
   const imageReferenceCount = intents.filter((intent) => intent === 'image_reference').length;
   const sourceVideoCount = intents.filter((intent) => intent === 'source_video').length;
+  const audioReferenceCount = intents.filter((intent) => intent === 'audio_reference').length;
   const hasFrameIntent = firstFrameCount > 0 || lastFrameCount > 0;
-  const hasNonFrameIntent = imageReferenceCount > 0 || sourceVideoCount > 0;
+  const hasNonFrameIntent = imageReferenceCount > 0 || sourceVideoCount > 0 || audioReferenceCount > 0;
 
   if (firstFrameCount > 1 || lastFrameCount > 1) {
     return 'Select at most one First frame and one Last frame reference.';
@@ -71,13 +77,17 @@ export function validateVideoReferenceCombination(
     return 'Last frame requires a First frame reference as well. Use First frame instead for a single starting frame.';
   }
   if (hasFrameIntent && hasNonFrameIntent) {
-    return 'First/Last frame references cannot be combined with Image reference or Source video.';
+    return 'First/Last frame references cannot be combined with Image reference, Source video, or Audio reference.';
   }
   if (context.maxReferenceImages !== undefined && imageReferenceCount > context.maxReferenceImages) {
     return `${context.modelName ?? 'This model'} supports at most ${context.maxReferenceImages} Image reference(s).`;
   }
   if (context.maxReferenceVideos !== undefined && sourceVideoCount > context.maxReferenceVideos) {
     return `${context.modelName ?? 'This model'} supports at most ${context.maxReferenceVideos} Source video reference(s).`;
+  }
+  const effectiveAudioCount = audioReferenceCount + (context.task === 'extend' && context.includeSourceAudio ? 1 : 0);
+  if (context.maxReferenceAudios !== undefined && effectiveAudioCount > context.maxReferenceAudios) {
+    return `${context.modelName ?? 'This model'} supports at most ${context.maxReferenceAudios} Audio reference(s)${context.task === 'extend' && context.includeSourceAudio ? ' (including source audio)' : ''}.`;
   }
   if ((context.task === 'edit' || context.task === 'extend') && sourceVideoCount !== 1) {
     return `Task "${context.task}" requires exactly one Source video reference.`;

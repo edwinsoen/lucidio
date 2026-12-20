@@ -2,27 +2,38 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 
 const SAFE_ID = '[A-Za-z0-9_-]+';
-export type SupportedMediaContentType = 'image/jpeg' | 'image/png' | 'image/webp' | 'video/mp4';
-export type SupportedMediaExtension = 'jpg' | 'jpeg' | 'png' | 'webp' | 'mp4';
+export type SupportedMediaContentType = 'image/jpeg' | 'image/png' | 'image/webp' | 'video/mp4' | 'audio/wav' | 'audio/mpeg';
+export type SupportedMediaExtension = 'jpg' | 'jpeg' | 'png' | 'webp' | 'mp4' | 'wav' | 'mp3';
 
-const EXTENSIONS = new Set<SupportedMediaExtension>(['jpg', 'jpeg', 'png', 'webp', 'mp4']);
+const EXTENSIONS = new Set<SupportedMediaExtension>(['jpg', 'jpeg', 'png', 'webp', 'mp4', 'wav', 'mp3']);
 const CONTENT_TYPES_BY_EXT: Record<SupportedMediaExtension, SupportedMediaContentType> = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   png: 'image/png',
   webp: 'image/webp',
-  mp4: 'video/mp4'
+  mp4: 'video/mp4',
+  wav: 'audio/wav',
+  mp3: 'audio/mpeg'
 };
 const EXT_BY_CONTENT_TYPE: Record<string, Exclude<SupportedMediaExtension, 'jpeg'>> = {
   'image/jpeg': 'jpg',
   'image/jpg': 'jpg',
   'image/png': 'png',
   'image/webp': 'webp',
-  'video/mp4': 'mp4'
+  'video/mp4': 'mp4',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/vnd.wave': 'wav',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3'
 };
 
+export const UPLOADABLE_IMAGE_CONTENT_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
+export const UPLOADABLE_AUDIO_CONTENT_TYPES = ['audio/wav', 'audio/x-wav', 'audio/wave', 'audio/vnd.wave', 'audio/mpeg', 'audio/mp3'] as const;
+
 export function extensionForContentType(contentType: string): Exclude<SupportedMediaExtension, 'jpeg'> {
-  const ext = EXT_BY_CONTENT_TYPE[contentType.toLowerCase()];
+  const ext = EXT_BY_CONTENT_TYPE[normalizeContentType(contentType)];
   if (!ext) throw new Error('Unsupported media content type');
   return ext;
 }
@@ -49,8 +60,17 @@ export function isVideoContentType(contentType: string): boolean {
   return normalizeContentType(contentType) === 'video/mp4';
 }
 
+export function isAudioContentType(contentType: string): boolean {
+  const normalized = normalizeContentType(contentType);
+  return normalized === 'audio/wav' || normalized === 'audio/mpeg';
+}
+
 export function normalizeContentType(contentType: string): string {
-  return contentType.toLowerCase() === 'image/jpg' ? 'image/jpeg' : contentType.toLowerCase();
+  const lower = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  if (lower === 'image/jpg') return 'image/jpeg';
+  if (lower === 'audio/x-wav' || lower === 'audio/wave' || lower === 'audio/vnd.wave') return 'audio/wav';
+  if (lower === 'audio/mp3') return 'audio/mpeg';
+  return lower;
 }
 
 export function createGenerationObjectKey(prefix: string, jobId: string, generationId: string, contentType: string): string {

@@ -24,7 +24,10 @@ export const defaultControls: GenerationControls = {
 };
 
 export function fmtDur(sec: number): string {
-  return `0:${String(sec).padStart(2, '0')}`;
+  const total = Math.max(0, Math.round(sec));
+  const mins = Math.floor(total / 60);
+  const rem = total % 60;
+  return `${mins}:${String(rem).padStart(2, '0')}`;
 }
 
 export function palStyle(index: number): CSSProperties {
@@ -61,10 +64,12 @@ function gen(seq: { current: number }, data: Partial<Generation>): Generation {
 }
 
 export function cloneControls(ctl: Partial<GenerationControls> = defaultControls): GenerationControls {
+  const { extension, ...rest } = ctl;
   return {
     ...defaultControls,
-    ...ctl,
-    params: isRecord(ctl?.params) ? { ...(ctl.params as Record<string, CatalogValue>) } : {}
+    ...rest,
+    params: isRecord(ctl?.params) ? { ...(ctl.params as Record<string, CatalogValue>) } : {},
+    ...(extension ? { extension: { ...extension } } : {})
   };
 }
 

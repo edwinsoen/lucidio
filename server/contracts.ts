@@ -65,6 +65,13 @@ export interface ReferenceMedia {
   providerTask?: GenerationProviderTask;
 }
 
+export type VideoExtensionSourceMode = 'tail_5s' | 'full_video';
+
+export interface VideoExtensionOptions {
+  sourceMode: VideoExtensionSourceMode;
+  includeSourceAudio?: boolean;
+}
+
 export interface GenerateRequest {
   mode: 'image' | 'video';
   modelId: string;
@@ -78,6 +85,7 @@ export interface GenerateRequest {
   guidance?: number;
   seed?: number | '';
   params?: Record<string, CatalogValue>;
+  extension?: VideoExtensionOptions;
   references?: ReferenceMedia[];
   referenceSelections?: GenerationReferenceSelection[];
   projectId: string;

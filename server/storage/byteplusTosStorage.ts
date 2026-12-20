@@ -143,6 +143,46 @@ export class BytePlusTosStorageAdapter implements ObjectStorageAdapter {
     }
   }
 
+  async headObject(input: { key: string; signal?: AbortSignal }): Promise<{ size: number; contentType?: string }> {
+    validateObjectKey(input.key, this.config.keyPrefix);
+    const url = this.objectUrl(input.key);
+    const headers = signRequest({
+      method: 'HEAD',
+      url,
+      region: this.config.region,
+      credentials: this.credentials()
+    });
+    let response: Response;
+    try {
+      response = await this.fetchWithTimeout(
+        url,
+        { method: 'HEAD', headers },
+        'BytePlus TOS head request timed out.',
+        this.options.fetchTimeoutMs,
+        input.signal
+      );
+    } catch (error) {
+      if (error instanceof Error && /timed out|cancelled/i.test(error.message)) throw error;
+      throw new Error(`BytePlus TOS head request failed before HTTP response: ${safeNetworkError(error)}. Check storage.byteplusTos.endpoint/publicBaseUrl, bucket, region, credentials, and network access.`, { cause: error });
+    }
+    if (!response.ok) {
+      throw new HttpStatusError(
+        `BytePlus TOS head failed (${response.status}): ${await safeResponseText(response)}`,
+        response.status,
+        parseRetryAfterMs(response.headers.get('retry-after'))
+      );
+    }
+    const rawContentLength = response.headers.get('content-length')?.trim();
+    const contentLength = rawContentLength ? Number(rawContentLength) : Number.NaN;
+    if (!Number.isFinite(contentLength) || contentLength < 0) {
+      throw new Error('BytePlus TOS head response did not include a valid content-length header.');
+    }
+    return {
+      size: contentLength,
+      contentType: normalizeHeaderContentType(response.headers.get('content-type'))
+    };
+  }
+
   async deleteObject(key: string): Promise<void> {
     validateObjectKey(key, this.config.keyPrefix);
     const credentials = this.credentials();

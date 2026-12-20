@@ -38,9 +38,20 @@ export interface GetObjectResult {
   size: number;
 }
 
+export interface HeadObjectInput {
+  key: string;
+  signal?: AbortSignal;
+}
+
+export interface HeadObjectResult {
+  size: number;
+  contentType?: string;
+}
+
 export interface ObjectStorageAdapter {
   putObject(input: PutObjectInput): Promise<PutObjectResult>;
   presignGet(input: PresignGetInput): Promise<PresignGetResult>;
   getObject(input: GetObjectInput): Promise<GetObjectResult>;
+  headObject?(input: HeadObjectInput): Promise<HeadObjectResult>;
   deleteObject?(key: string): Promise<void>;
 }

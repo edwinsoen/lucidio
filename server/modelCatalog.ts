@@ -34,6 +34,15 @@ export interface ParameterDescriptor {
   notes?: string;
 }
 
+export interface VideoExtensionInputSpec {
+  defaultTailSeconds?: number;
+  minSeconds?: number;
+  maxSeconds?: number;
+  fps?: number;
+  zeroRotation?: boolean;
+  exactResolutionByRatio?: Record<string, string>;
+}
+
 export interface ModelCapabilities {
   tasks: string[];
   resolutions?: string[];
@@ -46,10 +55,12 @@ export interface ModelCapabilities {
   videoFormat?: string;
   maxReferenceImages?: number;
   maxReferenceVideos?: number;
+  maxReferenceAudios?: number;
   maxOutputImages?: number;
   audio?: boolean;
   draft?: boolean;
   serviceTiers?: string[];
+  extensionInput?: VideoExtensionInputSpec;
 }
 
 export type ModelProvider = 'byteplus' | 'gemini' | 'openrouter';
@@ -165,6 +176,7 @@ function validateCapabilities(value: Record<string, unknown>, label: string): Mo
   const tasks = requiredStringArray(value, `${label}.tasks`);
   if (tasks.length === 0) throw new CatalogError('Invalid model catalog', `${label}.tasks must contain at least one task`);
   const durationValue = value.durationSeconds === undefined ? undefined : validateDuration(requiredRecord(value, `${label}.durationSeconds`), `${label}.durationSeconds`);
+  const extensionInput = value.extensionInput === undefined ? undefined : validateExtensionInput(requiredRecord(value, `${label}.extensionInput`), `${label}.extensionInput`);
   return stripUndefined({
     tasks,
     resolutions: optionalStringArray(value, 'resolutions'),
@@ -176,10 +188,35 @@ function validateCapabilities(value: Record<string, unknown>, label: string): Mo
     videoFormat: optionalString(value, 'videoFormat'),
     maxReferenceImages: optionalNumber(value, 'maxReferenceImages'),
     maxReferenceVideos: optionalNumber(value, 'maxReferenceVideos'),
+    maxReferenceAudios: optionalNumber(value, 'maxReferenceAudios'),
     maxOutputImages: optionalNumber(value, 'maxOutputImages'),
     audio: optionalBoolean(value, 'audio'),
     draft: optionalBoolean(value, 'draft'),
-    serviceTiers: optionalStringArray(value, 'serviceTiers')
+    serviceTiers: optionalStringArray(value, 'serviceTiers'),
+    extensionInput
+  });
+}
+
+function validateExtensionInput(value: Record<string, unknown>, label: string): VideoExtensionInputSpec {
+  const exactResRaw = value.exactResolutionByRatio;
+  let exactResolutionByRatio: Record<string, string> | undefined;
+  if (exactResRaw !== undefined) {
+    const rec = asRecord(exactResRaw, `${label}.exactResolutionByRatio`);
+    exactResolutionByRatio = {};
+    for (const [ratio, dim] of Object.entries(rec)) {
+      if (typeof dim !== 'string' || !/^\d+x\d+$/.test(dim.trim())) {
+        throw new CatalogError('Invalid model catalog', `${label}.exactResolutionByRatio.${ratio} must be WIDTHxHEIGHT`);
+      }
+      exactResolutionByRatio[ratio] = dim.trim();
+    }
+  }
+  return stripUndefined({
+    defaultTailSeconds: optionalNumber(value, 'defaultTailSeconds'),
+    minSeconds: optionalNumber(value, 'minSeconds'),
+    maxSeconds: optionalNumber(value, 'maxSeconds'),
+    fps: optionalNumber(value, 'fps'),
+    zeroRotation: optionalBoolean(value, 'zeroRotation'),
+    exactResolutionByRatio
   });
 }
 

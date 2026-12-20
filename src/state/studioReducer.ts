@@ -1,4 +1,4 @@
-import type { AppState, Generation, GenerationControls, GenerationProgress, GenerationReferenceSelection, ModelCatalog, OutputMode, Project, Scene, UploadedReference, VideoReferenceIntent } from '../types';
+import type { AppState, Generation, GenerationControls, GenerationProgress, GenerationReferenceSelection, ModelCatalog, OutputMode, Project, Scene, UploadedReference, VideoExtensionOptions, VideoReferenceIntent } from '../types';
 import { cloneControls, defaultControls } from '../lib/data';
 import { normalizeControls, normalizeStateForCatalog, type ParamPatch } from '../lib/modelCatalog';
 import { activeProject } from './studioSelectors';
@@ -309,9 +309,17 @@ export function setReferenceIntent(state: AppState, generationId: string, intent
   };
 }
 
-export function queuedGenerationFromControls(state: AppState, jobId: string, seq: number, pal: number, createdAt: string): Generation | null {
+export function queuedGenerationFromControls(
+  state: AppState,
+  jobId: string,
+  seq: number,
+  pal: number,
+  createdAt: string,
+  resolvedExtension?: VideoExtensionOptions
+): Generation | null {
   if (!state.activeProjectId || !state.activeSceneId) return null;
   const ctl = state.ctl;
+  const extension = resolvedExtension ? { ...resolvedExtension } : undefined;
   return {
     id: `g${seq}`,
     type: ctl.mode,
@@ -326,6 +334,7 @@ export function queuedGenerationFromControls(state: AppState, jobId: string, seq
     guidance: ctl.guidance,
     seed: ctl.seed,
     params: { ...ctl.params },
+    ...(extension ? { extension } : {}),
     pal,
     preferred: false,
     jobId,

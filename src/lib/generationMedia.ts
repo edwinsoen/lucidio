@@ -1,6 +1,7 @@
 import type { Generation, GenerationStatus, PostGenerationStage, PresignAssetRole, StoredMediaAsset } from '../types';
 
 const allowedProgressLabels = new Set([
+  'Preparing references',
   'Creating task',
   'Queued',
   'Generating image',
@@ -26,6 +27,19 @@ export function isImageAsset(asset: StoredMediaAsset | undefined): boolean {
 
 export function isVideoAsset(asset: StoredMediaAsset | undefined): boolean {
   return asset?.contentType.toLowerCase() === 'video/mp4';
+}
+
+export function normalizeAudioMimeType(contentType: string | undefined): 'audio/wav' | 'audio/mpeg' | null {
+  const lower = contentType?.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  if (lower === 'audio/wav' || lower === 'audio/x-wav' || lower === 'audio/wave' || lower === 'audio/vnd.wave') return 'audio/wav';
+  if (lower === 'audio/mpeg' || lower === 'audio/mp3') return 'audio/mpeg';
+  return null;
+}
+
+export const MAX_TOTAL_AUDIO_REFERENCE_BYTES = 128 * 1024 * 1024;
+
+export function isAudioAsset(asset: StoredMediaAsset | undefined): boolean {
+  return normalizeAudioMimeType(asset?.contentType) !== null;
 }
 
 export function mediaAssetForRole(generation: Generation, role: PresignAssetRole): StoredMediaAsset | undefined {
