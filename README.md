@@ -77,7 +77,7 @@ docs/
   provider/byteplus.md       BytePlus setup and provider behavior
 ```
 
-Ignored local/runtime paths include `node_modules/`, `dist/`, `dist-server/`, `local/`, `.omx/`, `.env*`, and `server/provider-config.local.yaml`.
+Ignored local/runtime paths include `node_modules/`, `dist/`, `dist-server/`, `local/`, `.omx/`, `.env*`, `server/provider-config.local.yaml`, and `server/auth-config.local.yaml`.
 
 ## Documentation
 
@@ -96,7 +96,7 @@ Durable workspace state is stored in browser IndexedDB database `lucidio-studio`
 - generation controls
 - cached model catalog
 
-Transient UI state is not persisted: modals, inline edit drafts, dropdown state, drag state, temporary API status, and preview URLs.
+Transient UI state is not persisted: modals, inline edit drafts, dropdown state, drag state, temporary API status, preview URLs, and auth session status.
 
 If IndexedDB is empty, `buildDefaultState()` creates one `Untitled project`, one `Scene 1`, no generations, no references, an empty prompt, and a random seed display.
 
@@ -104,21 +104,62 @@ If IndexedDB is empty, `buildDefaultState()` creates one `Untitled project`, one
 
 The browser calls `src/lib/api.ts`; provider calls stay server-side.
 
-Main backend routes:
+Public backend routes:
+
+- `GET /api/health`
+- `GET /api/auth/session`
+- `GET /api/auth/google/start`
+- `GET /api/auth/google/callback`
+- `POST /api/auth/logout`
+
+Auth-gated backend routes (require an allowlisted Google session cookie):
 
 - `GET /api/models`
-- `POST /api/auth/login`
-- `POST /api/auth/logout`
+- `POST /api/references/upload`
 - `POST /api/generate`
 - `POST /api/generate/:jobId/cancel`
+- `POST /api/generate/:jobId/resume`
+- `POST /api/generate/:jobId/retry`
 - `GET /api/generate/:jobId/status`
 - `GET /api/generate/:jobId/events`
 - `POST /api/media/presign`
+- `POST /api/media/thumbnail`
 - `GET /api/download/:generationId` returns `410` for the retired legacy download path.
 
 Generation jobs are in memory. Completed media is stored in object storage, but active job status and cancellation state do not survive a server restart.
 
 ## How To Do Common Tasks
+
+### Configure Google Authentication And Allowlist
+
+Lucidio gates all non-auth `/api/*` endpoints using server-side Google OAuth 2.0 (Authorization Code + PKCE) and stateless HMAC-signed `HttpOnly` session cookies. Workspace data remains local in browser IndexedDB.
+
+1. Copy the example auth config:
+
+```bash
+cp server/auth-config.example.yaml server/auth-config.local.yaml
+```
+
+2. Add allowed Google account emails to `auth.allowlist.emails` in `server/auth-config.local.yaml`.
+3. In Google Cloud Console, create a **Web application** OAuth 2.0 Client ID and register the authorized redirect URI:
+   - Local dev: `http://localhost:5188/api/auth/google/callback`
+   - Production: `https://<your-domain>/api/auth/google/callback`
+4. Set the required environment variables (do not put secrets in YAML):
+
+```bash
+export GOOGLE_OAUTH_CLIENT_ID="..."
+export GOOGLE_OAUTH_CLIENT_SECRET="..."
+export LUCIDIO_AUTH_SESSION_SECRET="$(openssl rand -hex 32)"
+```
+
+For local development without Google OAuth credentials, you may explicitly set `LUCIDIO_AUTH_DISABLED=true` (rejected when `NODE_ENV=production`).
+
+**Container deployment notes (e.g. BytePlus ECS / Cloud Run-style containers):**
+
+- Mount your auth YAML file and point `LUCIDIO_AUTH_CONFIG` to its path.
+- Set `LUCIDIO_PUBLIC_ORIGIN=https://<your-domain>` and `LUCIDIO_TRUST_PROXY=1` (or `true`) when running behind TLS-terminating ingress/ALB.
+- Share `LUCIDIO_AUTH_SESSION_SECRET` across container replicas so stateless cookies validate on any instance.
+- Configure container health checks against `GET /api/health`.
 
 ### Add Or Change UI
 
@@ -172,7 +213,7 @@ Set the environment variables referenced by that config, then run `npm run dev`.
 
 ## Current Non-goals
 
-Lucidio does not currently include upload/reference-file workflows, sync, persistent server-side job storage, real auth, billing, account management, or non-BytePlus providers.
+Lucidio does not currently include cloud workspace sync, persistent server-side job storage, billing, or multi-tenant account management.
 
 ## License
 

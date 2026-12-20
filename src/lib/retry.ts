@@ -28,6 +28,7 @@ export class ClientHttpError extends Error {
 export function isTransientClientError(error: unknown): boolean {
   if (!error) return false;
   if (error instanceof ClientHttpError) {
+    if (error.code === 'auth_config_error') return false;
     return error.status === 408 || error.status === 429 || error.status >= 500;
   }
   if (error instanceof Error) {

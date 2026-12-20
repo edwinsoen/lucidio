@@ -1,4 +1,5 @@
 import type {
+  AuthSessionResponse,
   GenerationControls,
   GenerationMedia,
   GenerationProgress,
@@ -35,7 +36,7 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   let res: Response;
   const method = init?.method ?? 'GET';
   try {
-    res = await fetch(url, { headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) }, ...init });
+    res = await fetch(url, { credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) }, ...init });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`No HTTP response from ${method} ${url}: ${message}. Check that the API server is running and that the Vite proxy can reach it.`);
@@ -53,7 +54,7 @@ async function blobFetch(url: string, init?: RequestInit): Promise<Blob> {
   let res: Response;
   const method = init?.method ?? 'GET';
   try {
-    res = await fetch(url, { headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) }, ...init });
+    res = await fetch(url, { credentials: 'same-origin', headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) }, ...init });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`No HTTP response from ${method} ${url}: ${message}. Check that the API server is running and that the Vite proxy can reach it.`);
@@ -68,11 +69,14 @@ async function blobFetch(url: string, init?: RequestInit): Promise<Blob> {
 }
 
 export const api = {
-  login(name = 'Anonymous') {
-    return jsonFetch('/api/auth/login', { method: 'POST', body: JSON.stringify({ name }) });
+  authSession() {
+    return jsonFetch<AuthSessionResponse>('/api/auth/session');
+  },
+  googleSignInUrl() {
+    return '/api/auth/google/start';
   },
   logout() {
-    return jsonFetch('/api/auth/logout', { method: 'POST' });
+    return jsonFetch<{ ok: true }>('/api/auth/logout', { method: 'POST' });
   },
   models() {
     return jsonFetch<ModelsResponse>('/api/models');
@@ -82,14 +86,20 @@ export const api = {
     try {
       response = await fetch(`/api/references/upload?modelId=${encodeURIComponent(modelId)}`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': contentType || file.type },
         body: file
       });
     } catch (error) {
       throw new Error(`Reference upload failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const payload = await response.json() as { ok?: boolean; media?: StoredMediaAsset; error?: string; details?: string };
-    if (!response.ok || !payload.media) throw new Error(payload.details ? `${payload.error ?? 'Upload failed'}: ${payload.details}` : payload.error ?? `Upload failed (${response.status})`);
+    type UploadReferencePayload = { ok?: boolean; media?: StoredMediaAsset; error?: string; details?: string; code?: string };
+    let payload: UploadReferencePayload | null = null;
+    try { payload = await response.json() as UploadReferencePayload; } catch { payload = null; }
+    if (!response.ok || !payload?.media) {
+      const message = payload?.details ? `${payload.error ?? 'Upload failed'}: ${payload.details}` : payload?.error ?? `Upload failed (${response.status})`;
+      throw new ClientHttpError(message, response.status, payload?.code);
+    }
     return payload.media;
   },
   generate(payload: GenerationControls & { references: ReferenceMedia[]; referenceSelections?: GenerationReferenceSelection[]; projectId: string; sceneId: string | null }) {

@@ -1,5 +1,21 @@
 export type OutputMode = 'image' | 'video';
 
+export interface AuthUser {
+  email: string;
+  name: string;
+  picture?: string;
+  initials: string;
+}
+
+export interface AuthSessionResponse {
+  ok: true;
+  authEnabled: boolean;
+  configured: boolean;
+  authenticated: boolean;
+  user?: AuthUser;
+  error?: string;
+}
+
 export type CatalogPrimitive = string | number | boolean | null;
 export type CatalogValue = CatalogPrimitive | CatalogValue[] | { [key: string]: CatalogValue };
 

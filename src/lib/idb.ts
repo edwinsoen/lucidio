@@ -86,6 +86,10 @@ export function saveModelCatalogCache(cache: ModelCatalogCache): Promise<void> {
   return putValue(MODEL_CATALOG_KEY, cache);
 }
 
+export function deleteModelCatalogCache(): Promise<void> {
+  return deleteValue(MODEL_CATALOG_KEY);
+}
+
 export function thumbnailCacheStorageKey(cacheKey: string): string {
   return `${THUMBNAIL_PREFIX}${cacheKey}`;
 }

@@ -27,6 +27,10 @@ const testLogger = { info() {}, warn() {}, error() {} };
 const fastRetryPolicy: RetryPolicy = { maxAttempts: 3, baseDelayMs: 1, maxDelayMs: 5, factor: 2, jitter: 0 };
 const noRetryPolicy: RetryPolicy = { maxAttempts: 1, baseDelayMs: 1, maxDelayMs: 5, factor: 2, jitter: 0 };
 
+function createTestApp(deps: Parameters<typeof createApp>[0] = {}) {
+  return createApp({ auth: { loadConfig: () => ({ enabled: false, trustProxy: false }) }, ...deps });
+}
+
 function testConfig(options: { includeVideo?: boolean; includeGemini?: boolean; includeOpenRouter?: boolean } = {}): ProviderConfig {
   const configuredModels = catalog.models.filter((model) => model.provider === 'byteplus' && (model.modality === 'image' || (options.includeVideo && model.modality === 'video')));
   return {
@@ -668,7 +672,7 @@ describe('generation routes', () => {
   };
 
   before(async () => {
-    const app = createApp({ catalog, config: testConfig(), imageAdapter, storageAdapter, logger: testLogger, production: false, retryPolicy: fastRetryPolicy, mediaRetryPolicy: fastRetryPolicy });
+    const app = createTestApp({ catalog, config: testConfig(), imageAdapter, storageAdapter, logger: testLogger, production: false, retryPolicy: fastRetryPolicy, mediaRetryPolicy: fastRetryPolicy });
     await new Promise<void>((resolve) => {
       server = app.listen(0, () => resolve());
     });
@@ -716,7 +720,7 @@ describe('generation routes', () => {
     const cfg = testConfig();
     const imageModels = catalog.models.filter((model) => model.modality === 'image');
     for (const model of imageModels.filter((model) => model.id !== imageModel.id)) cfg.providers.byteplus!.modelArk.modelEndpointIds[model.id] = 'BYTEPLUS_ACCOUNT_ENDPOINT_ID_PLACEHOLDER';
-    const app = createApp({ catalog, config: cfg, imageAdapter, storageAdapter, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: cfg, imageAdapter, storageAdapter, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -730,7 +734,7 @@ describe('generation routes', () => {
   });
 
   it('returns configured image and video models from /api/models', async () => {
-    const app = createApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, storageAdapter, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, storageAdapter, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -747,7 +751,7 @@ describe('generation routes', () => {
   });
 
   it('exposes configured Gemini models (Nano Banana, Veo, Omni Flash) from /api/models', async () => {
-    const app = createApp({ catalog, config: testConfig({ includeVideo: true, includeGemini: true }), imageAdapter, storageAdapter, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: testConfig({ includeVideo: true, includeGemini: true }), imageAdapter, storageAdapter, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -767,7 +771,7 @@ describe('generation routes', () => {
   });
 
   it('exposes configured OpenRouter video models (Muse Video 2, Wan 3.0) from /api/models with derived referenceIntents', async () => {
-    const app = createApp({ catalog, config: testConfig({ includeVideo: true, includeGemini: true, includeOpenRouter: true }), imageAdapter, storageAdapter, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: testConfig({ includeVideo: true, includeGemini: true, includeOpenRouter: true }), imageAdapter, storageAdapter, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -1119,7 +1123,7 @@ describe('generation routes', () => {
         errors.push(data.map(String).join(' '));
       }
     };
-    const app = createApp({ catalog, config: testConfig(), imageAdapter: failingImageAdapter, storageAdapter, logger, production: false });
+    const app = createTestApp({ catalog, config: testConfig(), imageAdapter: failingImageAdapter, storageAdapter, logger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -1153,7 +1157,7 @@ describe('generation routes', () => {
         };
       }
     };
-    const app = createApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -1188,7 +1192,7 @@ describe('generation routes', () => {
         throw new VideoProviderError('Prompt violates the content policy. Request ID: req_123 task_id=task_456');
       }
     };
-    const app = createApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -1237,7 +1241,7 @@ describe('generation routes', () => {
         return { body: Buffer.from('fake image'), contentType: input.contentType ?? 'image/jpeg', size: 10 };
       }
     };
-    const app = createApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter: routeStorage, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter: routeStorage, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -1291,7 +1295,7 @@ describe('generation routes', () => {
         return { body: Buffer.from('fake image'), contentType: input.contentType ?? 'image/jpeg', size: 10 };
       }
     };
-    const app = createApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter: routeStorage, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter: routeStorage, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -1372,7 +1376,7 @@ describe('generation routes', () => {
         routeCalls.push(`delete:${key}`);
       }
     };
-    const app = createApp({
+    const app = createTestApp({
       catalog,
       config: testConfig({ includeVideo: true }),
       imageAdapter,
@@ -1448,7 +1452,7 @@ describe('generation routes', () => {
         return { body: Buffer.from('fake image'), contentType: input.contentType ?? 'image/jpeg', size: 10 };
       }
     };
-    const app = createApp({
+    const app = createTestApp({
       catalog,
       config: testConfig({ includeVideo: true }),
       imageAdapter,
@@ -1527,7 +1531,7 @@ describe('generation routes', () => {
       }
     };
 
-    const app = createApp({
+    const app = createTestApp({
       catalog,
       config: testConfig({ includeVideo: true }),
       imageAdapter,
@@ -1571,7 +1575,7 @@ describe('generation routes', () => {
     assert.equal(refreshes, 1);
 
     // Verify server-restart fallback recovery on a fresh app instance with empty JobStore
-    const restartedApp = createApp({
+    const restartedApp = createTestApp({
       catalog,
       config: testConfig({ includeVideo: true }),
       imageAdapter,
@@ -1630,7 +1634,7 @@ describe('generation routes', () => {
         routeCalls.push(`cancel:${taskId}`);
       }
     };
-    const app = createApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -1684,7 +1688,7 @@ describe('generation routes', () => {
         routeCalls.push(`delete:${key}`);
       }
     };
-    const app = createApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter: routeStorage, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter: routeStorage, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -1708,7 +1712,7 @@ describe('generation routes', () => {
   it('rejects missing endpoint config before job creation', async () => {
     const badConfig = testConfig();
     badConfig.providers.byteplus!.modelArk.modelEndpointIds[imageModel.id] = 'BYTEPLUS_ACCOUNT_ENDPOINT_ID_PLACEHOLDER';
-    const app = createApp({ catalog, config: badConfig, imageAdapter, storageAdapter, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: badConfig, imageAdapter, storageAdapter, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -1748,7 +1752,7 @@ describe('generation routes', () => {
         return { body: source, contentType: 'image/jpeg', size: source.length };
       }
     };
-    const app = createApp({ catalog, config: testConfig(), imageAdapter, storageAdapter: routeStorage, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: testConfig(), imageAdapter, storageAdapter: routeStorage, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
@@ -1780,7 +1784,7 @@ describe('generation routes', () => {
         return { body: source, contentType: 'image/jpeg', size: source.length };
       }
     };
-    const app = createApp({
+    const app = createTestApp({
       catalog,
       config: testConfig(),
       imageAdapter,
@@ -1822,7 +1826,7 @@ describe('generation routes', () => {
           return new Promise<never>(() => {});
         }
       };
-      const app1 = createApp({
+      const app1 = createTestApp({
         catalog,
         config: testConfig({ includeVideo: true }),
         imageAdapter,
@@ -1873,7 +1877,7 @@ describe('generation routes', () => {
         }
       };
       const store2 = new JobStore({ persistPath, logger: testLogger });
-      const app2 = createApp({
+      const app2 = createTestApp({
         catalog,
         config: testConfig({ includeVideo: true }),
         imageAdapter,
@@ -1931,7 +1935,7 @@ describe('generation routes', () => {
         return { bytes: Buffer.from('jpg'), contentType: 'image/jpeg' };
       }
     };
-    const app = createApp({
+    const app = createTestApp({
       catalog,
       config: testConfig({ includeVideo: true }),
       imageAdapter,
@@ -1999,7 +2003,7 @@ describe('generation routes', () => {
         throw new Error('not called');
       }
     };
-    const app = createApp({
+    const app = createTestApp({
       catalog,
       config: testConfig({ includeVideo: true, includeOpenRouter: true }),
       imageAdapter,
@@ -2156,7 +2160,7 @@ describe('generation routes', () => {
       }
     };
 
-    const app = createApp({
+    const app = createTestApp({
       catalog,
       config: testConfig({ includeVideo: true, includeOpenRouter: true }),
       imageAdapter,

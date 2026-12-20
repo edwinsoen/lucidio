@@ -28,6 +28,8 @@ export function useGenerationJobs({
   modelCatalog,
   genIndex,
   hydrated,
+  isAuthorized,
+  onAuthFailure,
   dispatchStudio,
   dispatchUi
 }: {
@@ -35,11 +37,15 @@ export function useGenerationJobs({
   modelCatalog: ModelCatalog | null;
   genIndex: Map<string, GenerationEntry>;
   hydrated: boolean;
+  isAuthorized: boolean;
+  onAuthFailure: (error: unknown) => boolean;
   dispatchStudio: React.Dispatch<StudioAction>;
   dispatchUi: React.Dispatch<UiAction>;
 }) {
   const genIndexRef = useRef(genIndex);
   genIndexRef.current = genIndex;
+  const isAuthorizedRef = useRef(isAuthorized);
+  isAuthorizedRef.current = isAuthorized;
 
   const resumedJobs = useRef(new Set<string>());
   const seenInIndex = useRef(new Set<string>());
@@ -129,7 +135,7 @@ export function useGenerationJobs({
   }, [cleanupJobWatch, dispatchStudio, dispatchUi]);
 
   const subscribeJob = useCallback((jobId: string, generationId: string) => {
-    if (unmountedRef.current || statusStreams.current.has(jobId)) return;
+    if (unmountedRef.current || !isAuthorizedRef.current || statusStreams.current.has(jobId)) return;
 
     const existingTimer = reconnectTimers.current.get(jobId);
     if (existingTimer !== undefined) {
@@ -138,7 +144,7 @@ export function useGenerationJobs({
     }
 
     const scheduleReconnect = () => {
-      if (unmountedRef.current || reconnectTimers.current.has(jobId) || statusStreams.current.has(jobId)) return;
+      if (unmountedRef.current || !isAuthorizedRef.current || reconnectTimers.current.has(jobId) || statusStreams.current.has(jobId)) return;
       if (seenInIndex.current.has(jobId) && !genIndexRef.current.has(generationId)) {
         cleanupJobWatch(jobId);
         jobNotificationMeta.current.delete(jobId);
@@ -155,7 +161,7 @@ export function useGenerationJobs({
     };
 
     const pollAndReconnect = async () => {
-      if (unmountedRef.current) return;
+      if (unmountedRef.current || !isAuthorizedRef.current) return;
       if (seenInIndex.current.has(jobId) && !genIndexRef.current.has(generationId)) {
         cleanupJobWatch(jobId);
         jobNotificationMeta.current.delete(jobId);
@@ -163,7 +169,7 @@ export function useGenerationJobs({
       }
       try {
         const status = await api.status(jobId);
-        if (unmountedRef.current) return;
+        if (unmountedRef.current || !isAuthorizedRef.current) return;
         reconnectAttempts.current.delete(jobId);
         const terminal = applyStatus(jobId, generationId, status);
         if (terminal) {
@@ -175,19 +181,29 @@ export function useGenerationJobs({
         if (typeof EventSource !== 'undefined') openEventSource();
         else scheduleReconnect();
       } catch (error) {
-        if (unmountedRef.current) return;
+        if (unmountedRef.current || !isAuthorizedRef.current) return;
+        if (onAuthFailure(error)) {
+          cleanupJobWatch(jobId);
+          resumedJobs.current.delete(jobId);
+          return;
+        }
         if (error instanceof ClientHttpError && error.status === 404) {
           const recovery = genIndexRef.current.get(generationId)?.generation.recovery;
           if (recovery?.providerTask) {
             try {
               await api.resume(jobId, recovery);
-              if (unmountedRef.current) return;
+              if (unmountedRef.current || !isAuthorizedRef.current) return;
               reconnectAttempts.current.delete(jobId);
               if (typeof EventSource !== 'undefined') openEventSource();
               else scheduleReconnect();
               return;
             } catch (resumeError) {
-              if (unmountedRef.current) return;
+              if (unmountedRef.current || !isAuthorizedRef.current) return;
+              if (onAuthFailure(resumeError)) {
+                cleanupJobWatch(jobId);
+                resumedJobs.current.delete(jobId);
+                return;
+              }
               if (resumeError instanceof ClientHttpError && (resumeError.status === 400 || resumeError.status === 404 || resumeError.status === 410)) {
                 markInterruptedFailure(jobId, generationId, 'Generation was interrupted by a server restart.');
                 return;
@@ -205,7 +221,7 @@ export function useGenerationJobs({
     };
 
     const openEventSource = () => {
-      if (unmountedRef.current || statusStreams.current.has(jobId)) return;
+      if (unmountedRef.current || !isAuthorizedRef.current || statusStreams.current.has(jobId)) return;
       const source = new EventSource(api.eventsUrl(jobId));
       statusStreams.current.set(jobId, source);
       source.addEventListener('status', (event) => {
@@ -247,10 +263,17 @@ export function useGenerationJobs({
     }
 
     openEventSource();
-  }, [applyStatus, cleanupJobWatch, markInterruptedFailure]);
+  }, [applyStatus, cleanupJobWatch, markInterruptedFailure, onAuthFailure]);
 
   useEffect(() => {
     if (!hydrated) return;
+    if (!isAuthorized) {
+      for (const watchedJobId of [...statusStreams.current.keys(), ...reconnectTimers.current.keys()]) {
+        cleanupJobWatch(watchedJobId);
+      }
+      resumedJobs.current.clear();
+      return;
+    }
     const activeJobIds = new Set<string>();
     for (const { generation } of genIndex.values()) {
       if (generation.jobId && (generation.status === 'queued' || generation.status === 'running' || generation.status === 'uploading')) {
@@ -270,7 +293,7 @@ export function useGenerationJobs({
         jobNotificationMeta.current.delete(watchedJobId);
       }
     }
-  }, [hydrated, genIndex, subscribeJob, cleanupJobWatch]);
+  }, [hydrated, isAuthorized, genIndex, subscribeJob, cleanupJobWatch]);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -286,6 +309,7 @@ export function useGenerationJobs({
   }, []);
 
   const generate = useCallback(async (): Promise<boolean> => {
+    if (!isAuthorized) return false;
     const snapshot = state;
     dispatchUi({ type: 'api-status', apiStatus: '' });
     try {
@@ -391,13 +415,14 @@ export function useGenerationJobs({
       subscribeJob(response.jobId, generation.id);
       return true;
     } catch (error) {
+      if (onAuthFailure(error)) return false;
       dispatchUi({ type: 'api-status', apiStatus: `Generation rejected (${error instanceof Error ? error.message : 'unknown error'})` });
       return false;
     }
-  }, [dispatchStudio, dispatchUi, genIndex, modelCatalog, state, subscribeJob]);
+  }, [dispatchStudio, dispatchUi, genIndex, isAuthorized, modelCatalog, onAuthFailure, state, subscribeJob]);
 
   const retryGeneration = useCallback(async (generationId: string): Promise<boolean> => {
-    if (retryingGenerationIds.current.has(generationId)) return false;
+    if (!isAuthorized || retryingGenerationIds.current.has(generationId)) return false;
     const generation = genIndex.get(generationId)?.generation;
     if (!generation || generation.status !== 'failed' || !generation.retryable || !generation.jobId) return false;
 
@@ -430,6 +455,7 @@ export function useGenerationJobs({
       subscribeJob(nextJobId, generation.id);
       return true;
     } catch (error) {
+      if (onAuthFailure(error)) return false;
       if (error instanceof ClientHttpError && (error.status === 404 || error.status === 410 || error.status === 400)) {
         dispatchStudio({
           type: 'patch-generation',
@@ -442,7 +468,7 @@ export function useGenerationJobs({
     } finally {
       retryingGenerationIds.current.delete(generationId);
     }
-  }, [cleanupJobWatch, dispatchStudio, dispatchUi, genIndex, subscribeJob]);
+  }, [cleanupJobWatch, dispatchStudio, dispatchUi, genIndex, isAuthorized, onAuthFailure, subscribeJob]);
 
   const toggleReference = useCallback((generationId: string) => {
     const selected = genIndex.get(generationId)?.generation;

@@ -147,6 +147,22 @@ export interface PresignResponse {
   filename?: string;
 }
 
+export interface AuthUser {
+  email: string;
+  name: string;
+  picture?: string;
+  initials: string;
+}
+
+export interface AuthSessionResponse {
+  ok: true;
+  authEnabled: boolean;
+  configured: boolean;
+  authenticated: boolean;
+  user?: AuthUser;
+  error?: string;
+}
+
 export interface ApiErrorResponse {
   ok: false;
   error: string;

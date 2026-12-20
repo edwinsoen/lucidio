@@ -9,6 +9,7 @@ import { deleteGenerationThumbnails } from '../lib/thumbnailCache';
 import { activeProject, activeScene, generationIndex, previewNavigation, scopedUploadedReferences, selectedReferenceGenerations } from '../state/studioSelectors';
 import { nextSequence, studioReducer, type StudioAction } from '../state/studioReducer';
 import { initialUiState, uiReducer } from '../state/uiReducer';
+import { useAuth } from './useAuth';
 import { useGenerationJobs } from './useGenerationJobs';
 import { useMediaUrls } from './useMediaUrls';
 import { useStudioBootstrap } from './useStudioBootstrap';
@@ -26,15 +27,32 @@ function resolveUploadedAudioContentType(file: File): 'audio/wav' | 'audio/mpeg'
 export function useStudio() {
   const [state, dispatchStudio] = useReducer(studioReducer, undefined, buildDefaultState);
   const [ui, dispatchUi] = useReducer(uiReducer, initialUiState);
-  const modelCatalog = useStudioBootstrap({ state, hydrated: ui.hydrated, dispatchStudio, dispatchUi });
+  const auth = useAuth();
+  const modelCatalog = useStudioBootstrap({
+    state,
+    hydrated: ui.hydrated,
+    isAuthorized: auth.isAuthorized,
+    onAuthFailure: auth.handleAuthFailure,
+    dispatchStudio,
+    dispatchUi
+  });
   const currentModel = modelById(modelCatalog, state.ctl.modelId);
   const project = activeProject(state);
   const scene = activeScene(state);
   const genIndex = useMemo(() => generationIndex(state), [state]);
   const refs = useMemo(() => selectedReferenceGenerations(state, genIndex), [state, genIndex]);
   const preview = useMemo(() => previewNavigation(ui.previewGenId, genIndex), [ui.previewGenId, genIndex]);
-  const { mediaUrls, ensureMediaUrl, download } = useMediaUrls(dispatchUi);
-  const { generate, retryGeneration, toggleReference } = useGenerationJobs({ state, modelCatalog, genIndex, hydrated: ui.hydrated, dispatchStudio, dispatchUi });
+  const { mediaUrls, ensureMediaUrl, download } = useMediaUrls(dispatchUi, auth.isAuthorized, auth.handleAuthFailure);
+  const { generate, retryGeneration, toggleReference } = useGenerationJobs({
+    state,
+    modelCatalog,
+    genIndex,
+    hydrated: ui.hydrated,
+    isAuthorized: auth.isAuthorized,
+    onAuthFailure: auth.handleAuthFailure,
+    dispatchStudio,
+    dispatchUi
+  });
 
   const dispatchUserStudio = useCallback((action: StudioAction) => {
     dispatchUi({ type: 'api-status', apiStatus: '' });
@@ -60,7 +78,7 @@ export function useStudio() {
   const uploadReference = useCallback(async (file: File) => {
     const canUploadImage = supportsLocalReferenceUpload(currentModel);
     const canUploadAudio = supportsAudioReference(currentModel);
-    if (uploadingReferenceRef.current || !project || !scene || !currentModel || (!canUploadImage && !canUploadAudio)) return;
+    if (!auth.isAuthorized || uploadingReferenceRef.current || !project || !scene || !currentModel || (!canUploadImage && !canUploadAudio)) return;
 
     const sceneUploads = scopedUploadedReferences(state.uploadedReferences, project.id, scene.id);
     let contentType: string;
@@ -117,12 +135,13 @@ export function useStudio() {
       const media = await api.uploadReference(currentModel.id, file, contentType);
       dispatchStudio({ type: 'add-uploaded-reference', reference: { id: crypto.randomUUID(), projectId: project.id, sceneId: scene.id, name: file.name, media } });
     } catch (error) {
+      if (auth.handleAuthFailure(error)) return;
       dispatchUi({ type: 'api-status', apiStatus: `Reference upload failed: ${error instanceof Error ? error.message : String(error)}` });
     } finally {
       uploadingReferenceRef.current = false;
       setUploadingReference(false);
     }
-  }, [currentModel, project, scene, refs, state.ctl.mode, state.ctl.extension, state.ctl.params.task, state.referenceSelections, state.uploadedReferences]);
+  }, [auth.handleAuthFailure, auth.isAuthorized, currentModel, project, scene, refs, state.ctl.mode, state.ctl.extension, state.ctl.params.task, state.referenceSelections, state.uploadedReferences]);
   const generatingRef = useRef(false);
 
   const runGenerate = useCallback(async () => {
@@ -201,6 +220,7 @@ export function useStudio() {
       openProjectMenuId: ui.openProjectMenuId,
       projectMenuAnchor: ui.projectMenuAnchor,
       catalog: modelCatalog,
+      auth,
       onSelectProject: (projectId: string) => dispatchUserStudio({ type: 'set-active-project', projectId }),
       onToggleProjectMenu: (projectId: string, anchor: { top: number; right: number }) => dispatchUi({ type: 'toggle-project-menu', projectId, anchor }),
       onRequestDeleteProject: (projectId: string) => dispatchUi({ type: 'request-delete-project', projectId }),
@@ -220,7 +240,8 @@ export function useStudio() {
       referenceSelections: state.referenceSelections ?? [],
       mediaUrls,
       apiStatus: ui.apiStatus,
-      canGenerate: Boolean(project && scene && currentModel),
+      auth,
+      canGenerate: Boolean(auth.isAuthorized && project && scene && currentModel),
       generating,
       composerOpen: ui.composerOpen,
       onCloseComposer: () => dispatchUi({ type: 'close-composer' }),

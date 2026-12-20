@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, MoreHorizontal, Plus, Trash2 } from 'lucide-react';
 import type { ModelCatalog, Project } from '../types';
+import type { AuthState } from '../app/useAuth';
+import { AuthControl } from './AuthControl';
 import { UsageMeter } from './UsageMeter';
 
-export function Header({ projects, activeProjectId, openProjectMenuId, projectMenuAnchor, catalog, onSelectProject, onToggleProjectMenu, onRequestDeleteProject, onNewProject }: {
+export function Header({ projects, activeProjectId, openProjectMenuId, projectMenuAnchor, catalog, auth, onSelectProject, onToggleProjectMenu, onRequestDeleteProject, onNewProject }: {
   projects: Project[];
   activeProjectId: string | null;
   openProjectMenuId: string | null;
   projectMenuAnchor: { top: number; right: number } | null;
   catalog: ModelCatalog | null;
+  auth: Pick<AuthState, 'status' | 'authEnabled' | 'user' | 'authError' | 'signingOut' | 'signIn' | 'signOut'>;
   onSelectProject: (id: string) => void;
   onToggleProjectMenu: (id: string, anchor: { top: number; right: number }) => void;
   onRequestDeleteProject: (id: string) => void;
@@ -69,6 +72,15 @@ export function Header({ projects, activeProjectId, openProjectMenuId, projectMe
         <button className="new-tab" onClick={onNewProject}>+</button>
       </div>
       <UsageMeter catalog={catalog} />
+      <AuthControl
+        status={auth.status}
+        authEnabled={auth.authEnabled}
+        user={auth.user}
+        authError={auth.authError}
+        signingOut={auth.signingOut}
+        onSignIn={auth.signIn}
+        onSignOut={() => { void auth.signOut(); }}
+      />
     </header>
   );
 }
