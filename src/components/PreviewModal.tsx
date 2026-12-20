@@ -94,6 +94,14 @@ export function PreviewModal({
   }, [nextGenerationId, onNavigate, previousGenerationId]);
 
   const generationParams = Object.entries(generation.params ?? {}).map(([key, value]) => [parameterLabel(key), displayCatalogValue(value)]);
+  const extTailSeconds = model?.capabilities.extensionInput?.defaultTailSeconds ?? 5;
+  const extensionLabel = generation.extension
+    ? (generation.extension.sourceMode === 'full_video'
+      ? 'Full video'
+      : generation.extension.includeSourceAudio
+        ? `${extTailSeconds}s tail + source audio`
+        : `${extTailSeconds}s tail`)
+    : null;
   const params = [
     ['Model', model?.displayName ?? modelName(catalog, generation.modelId)],
     ['Type', generation.type === 'video' ? 'Video' : 'Image'],
@@ -103,6 +111,7 @@ export function PreviewModal({
       ? [['Duration', `${generation.length}s`], ['Frame rate', `${generation.fps} fps`], ['Camera motion', generation.camera ? 'On' : 'Off'], ['Audio', generation.audio ? 'On' : 'Off']]
       : [['Guidance', String(generation.guidance)]]),
     ...generationParams,
+    ...(extensionLabel ? [['Extension reference', extensionLabel]] : []),
     ['Status', generationStatusLabel(generation.status)],
     ['Seed', `#${generation.seed || 'random'}`]
   ];

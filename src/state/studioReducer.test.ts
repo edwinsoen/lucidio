@@ -140,7 +140,7 @@ describe('studio reducer', () => {
     assert.equal(nextSequence({ ...state, seq: 9 }), 10);
   });
 
-  it('builds queued generation snapshots outside the reducer', () => {
+  it('builds queued generation snapshots outside the reducer and records extension options only for task=extend', () => {
     const state = buildDefaultState();
     const queued = queuedGenerationFromControls({ ...state, ctl: { ...state.ctl, prompt: 'A sunrise', modelId: 'seedream' } }, 'job_1', 2, 3, '2026-01-01T00:00:00.000Z');
 
@@ -149,6 +149,46 @@ describe('studio reducer', () => {
     assert.equal(queued?.jobId, 'job_1');
     assert.equal(queued?.status, 'queued');
     assert.equal(queued?.pal, 3);
+    assert.equal(queued?.extension, undefined);
+
+    const extended = queuedGenerationFromControls(
+      {
+        ...state,
+        ctl: {
+          ...state.ctl,
+          mode: 'video',
+          modelId: 'meta/muse-video-2',
+          prompt: 'Continue seamlessly',
+          params: { task: 'extend' },
+          extension: { sourceMode: 'tail_5s', includeSourceAudio: true }
+        }
+      },
+      'job_2',
+      3,
+      1,
+      '2026-01-01T00:00:00.000Z',
+      { sourceMode: 'tail_5s', includeSourceAudio: true }
+    );
+    assert.deepEqual(extended?.extension, { sourceMode: 'tail_5s', includeSourceAudio: true });
+
+    const nonExtended = queuedGenerationFromControls(
+      {
+        ...state,
+        ctl: {
+          ...state.ctl,
+          mode: 'video',
+          modelId: 'meta/muse-video-2',
+          prompt: 'Fresh clip',
+          params: { task: 'extend' },
+          extension: { sourceMode: 'tail_5s', includeSourceAudio: true }
+        }
+      },
+      'job_3',
+      4,
+      1,
+      '2026-01-01T00:00:00.000Z'
+    );
+    assert.equal(nonExtended?.extension, undefined);
   });
 
   it('coerces output_format to png when Seedream 5.5 background is transparent and enables local reference uploads', () => {

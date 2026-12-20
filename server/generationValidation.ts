@@ -1,6 +1,23 @@
 import type { CatalogValue, ModelCatalog, ModelCatalogEntry, ParameterDescriptor } from './modelCatalog.js';
-import type { GenerateRequest, GenerationProviderTask, GenerationReferenceSelection, ReferenceMedia, StoredMediaAsset, VideoReferenceIntent } from './contracts.js';
-import { assertContentTypeMatchesKey, isImageContentType, isUploadedReferenceKey, isVideoContentType, normalizeContentType, validateObjectKey } from './mediaKeys.js';
+import type {
+  GenerateRequest,
+  GenerationProviderTask,
+  GenerationReferenceSelection,
+  ReferenceMedia,
+  StoredMediaAsset,
+  VideoExtensionOptions,
+  VideoExtensionSourceMode,
+  VideoReferenceIntent
+} from './contracts.js';
+import {
+  assertContentTypeMatchesKey,
+  isAudioContentType,
+  isImageContentType,
+  isUploadedReferenceKey,
+  isVideoContentType,
+  normalizeContentType,
+  validateObjectKey
+} from './mediaKeys.js';
 
 export class RequestValidationError extends Error {
   constructor(message: string, public readonly details?: string) {
@@ -14,14 +31,16 @@ export interface ValidatedGenerateRequest {
   model: ModelCatalogEntry;
   providerParams: Record<string, CatalogValue>;
   references: ReferenceMedia[];
+  extension?: VideoExtensionOptions;
 }
 
 const UI_TOP_LEVEL_KEYS = new Set([
-  'mode', 'modelId', 'prompt', 'ratio', 'res', 'length', 'fps', 'camera', 'audio', 'guidance', 'seed', 'params', 'references', 'referenceSelections', 'projectId', 'sceneId'
+  'mode', 'modelId', 'prompt', 'ratio', 'res', 'length', 'fps', 'camera', 'audio', 'guidance', 'seed', 'params', 'extension', 'references', 'referenceSelections', 'projectId', 'sceneId'
 ]);
 const PROVIDER_PARAMS_EXCLUDED_FROM_CLIENT = new Set(['model', 'prompt', 'image', 'content', 'callback_url', 'execution_expires_after', 'safety_identifier', 'response_format', 'input', 'instances', 'parameters', 'image_size', 'aspect_ratio', 'mime_type', 'numberOfVideos', 'frame_images', 'input_references', 'previous_job_id']);
 const SINGLE_OUTPUT_REJECTED_PARAMS = new Set(['sequential_image_generation', 'sequential_image_generation_options.max_images']);
 const VIDEO_REFERENCE_INTENTS: VideoReferenceIntent[] = ['image_reference', 'first_frame', 'last_frame', 'source_video', 'audio_reference', 'sample_task'];
+const VIDEO_EXTENSION_SOURCE_MODES: VideoExtensionSourceMode[] = ['tail_5s', 'full_video'];
 
 export function validateGenerateRequest(body: unknown, catalog: ModelCatalog, mediaKeyPrefix = 'generations'): ValidatedGenerateRequest {
   const raw = record(body, 'request body');
@@ -46,11 +65,13 @@ export function supportedReferenceIntentsForModel(model: ModelCatalogEntry): Vid
   if (tasks.has('image-to-video-first-frame') || tasks.has('image-to-video-first-and-last-frames')) intents.add('first_frame');
   if (tasks.has('image-to-video-first-and-last-frames')) intents.add('last_frame');
   if (tasks.has('video-reference') || tasks.has('video-modification') || tasks.has('video-extension')) intents.add('source_video');
+  if (tasks.has('audio-reference')) intents.add('audio_reference');
   return [...intents];
 }
 
 function validateImageRequest(raw: Record<string, unknown>, model: ModelCatalogEntry, mediaKeyPrefix: string): ValidatedGenerateRequest {
   if (model.modality !== 'image') throw new RequestValidationError('Unsupported model', `${model.id} is not an image generation model.`);
+  if (raw.extension !== undefined) throw new RequestValidationError('Unsupported extension options', 'extension options are only accepted for video generation.');
 
   const prompt = validatePrompt(raw.prompt, model);
   const ratio = stringValue(raw.ratio, 'ratio');
@@ -104,26 +125,93 @@ function validateVideoRequest(raw: Record<string, unknown>, model: ModelCatalogE
   if (seed !== undefined && parameter(model, 'seed')) setCanonicalParameter(providerParams, model, 'seed', validateCatalogParamValue(parameter(model, 'seed')!, seed));
 
   const references = validateReferences(raw.references, model, 'video', mediaKeyPrefix);
-  if (providerParams.task === 'edit' || providerParams.task === 'extend') {
+  const taskParam = parameter(model, 'task');
+  const effectiveTask = providerParams.task ?? taskParam?.default ?? taskParam?.enum?.[0];
+  if (effectiveTask === 'edit' || effectiveTask === 'extend') {
+    if (providerParams.task === undefined) {
+      providerParams.task = effectiveTask;
+    }
     const sourceVideoCount = references.filter((reference) => reference.intent === 'source_video').length;
     if (sourceVideoCount !== 1) {
-      throw new RequestValidationError('Source video required', `Task "${providerParams.task}" requires exactly one source_video reference.`);
+      throw new RequestValidationError('Source video required', `Task "${effectiveTask}" requires exactly one source_video reference.`);
     }
   }
+
+  let extension: VideoExtensionOptions | undefined;
+  if (effectiveTask === 'extend') {
+    if (!model.capabilities.tasks.includes('video-extension')) {
+      throw new RequestValidationError('Unsupported task', `${model.displayName} does not support video extension.`);
+    }
+    extension = validateExtensionOptions(raw.extension);
+    if (extension.includeSourceAudio) {
+      if (extension.sourceMode !== 'tail_5s') {
+        throw new RequestValidationError('Invalid extension options', 'includeSourceAudio can only be enabled when sourceMode is tail_5s.');
+      }
+      if (!supportedReferenceIntentsForModel(model).includes('audio_reference')) {
+        throw new RequestValidationError('Unsupported extension options', `${model.displayName} does not support audio references for source audio extraction.`);
+      }
+    }
+    const explicitAudioCount = references.filter((reference) => reference.intent === 'audio_reference').length;
+    const effectiveAudioCount = explicitAudioCount + (extension.includeSourceAudio ? 1 : 0);
+    if (model.capabilities.maxReferenceAudios !== undefined && effectiveAudioCount > model.capabilities.maxReferenceAudios) {
+      throw new RequestValidationError(
+        'Too many audio references',
+        `${model.displayName} supports at most ${model.capabilities.maxReferenceAudios} audio reference(s)${extension.includeSourceAudio ? ' (including source audio)' : ''}.`
+      );
+    }
+    if (model.family === 'muse' && /(?<![A-Za-z0-9_])@Video\d+\b/i.test(prompt)) {
+      throw new RequestValidationError(
+        'Invalid extend prompt tag',
+        'Muse Video 2 extend mode does not accept @Video1 tags. Refer to "the previous video" instead.'
+      );
+    }
+  } else if (raw.extension !== undefined) {
+    throw new RequestValidationError('Unsupported extension options', 'extension options are only accepted when task is "extend".');
+  }
+
   // BytePlus first-frame and first-and-last-frame generation require ratio=adaptive
   // because output dimensions follow the first-frame image.
   if (model.provider === 'byteplus' && references.some((reference) => reference.intent === 'first_frame' || reference.intent === 'last_frame')) {
     providerParams.ratio = 'adaptive';
   }
   return {
-    request: baseRequest(raw, 'video', model.id, prompt, ratio, res, params, references),
+    request: baseRequest(raw, 'video', model.id, prompt, ratio, res, params, references, extension),
     model,
     providerParams,
-    references
+    references,
+    extension
   };
 }
 
-function baseRequest(raw: Record<string, unknown>, mode: 'image' | 'video', modelId: string, prompt: string, ratio: string, res: string, params: Record<string, CatalogValue>, references: ReferenceMedia[]): GenerateRequest {
+function validateExtensionOptions(value: unknown): VideoExtensionOptions {
+  if (value === undefined) {
+    return { sourceMode: 'tail_5s', includeSourceAudio: false };
+  }
+  const raw = record(value, 'extension');
+  for (const key of Object.keys(raw)) {
+    if (key !== 'sourceMode' && key !== 'includeSourceAudio') {
+      throw new RequestValidationError('Invalid extension options', `extension.${key} is not accepted.`);
+    }
+  }
+  const sourceModeRaw = stringValue(raw.sourceMode, 'extension.sourceMode');
+  if (!VIDEO_EXTENSION_SOURCE_MODES.includes(sourceModeRaw as VideoExtensionSourceMode)) {
+    throw new RequestValidationError('Invalid extension options', `extension.sourceMode must be one of: ${VIDEO_EXTENSION_SOURCE_MODES.join(', ')}.`);
+  }
+  const includeSourceAudio = optionalBoolean(raw.includeSourceAudio, 'extension.includeSourceAudio') ?? false;
+  return { sourceMode: sourceModeRaw as VideoExtensionSourceMode, includeSourceAudio };
+}
+
+function baseRequest(
+  raw: Record<string, unknown>,
+  mode: 'image' | 'video',
+  modelId: string,
+  prompt: string,
+  ratio: string,
+  res: string,
+  params: Record<string, CatalogValue>,
+  references: ReferenceMedia[],
+  extension?: VideoExtensionOptions
+): GenerateRequest {
   return {
     mode,
     modelId,
@@ -137,6 +225,7 @@ function baseRequest(raw: Record<string, unknown>, mode: 'image' | 'video', mode
     guidance: optionalNumber(raw.guidance, 'guidance'),
     seed: raw.seed === '' || raw.seed === undefined ? '' : optionalNumber(raw.seed, 'seed'),
     params,
+    ...(extension ? { extension } : {}),
     references,
     referenceSelections: validateReferenceSelections(raw.referenceSelections),
     projectId: stringValue(raw.projectId, 'projectId'),
@@ -276,14 +365,19 @@ function validateVideoReferences(value: unknown[], model: ModelCatalogEntry, med
     const intent = videoReferenceIntent(ref.intent, `${label}.intent`);
     if (!supported.includes(intent)) throw new RequestValidationError('Unsupported reference intent', `${intent} is not supported by ${model.displayName}.`);
     const media = validateMediaAsset(ref.media, `${label}.media`, mediaKeyPrefix);
-    if (isUploadedReferenceKey(media.key, mediaKeyPrefix)) throw new RequestValidationError('Unsupported uploaded reference', 'Local image references are supported only by BytePlus Seedream 5 models.');
+    const isUploadedAudio = intent === 'audio_reference' && isAudioContentType(media.contentType);
+    if (isUploadedReferenceKey(media.key, mediaKeyPrefix) && !isUploadedAudio) {
+      throw new RequestValidationError('Unsupported uploaded reference', 'Local image references are supported only by BytePlus Seedream 5 models.');
+    }
     const thumbnail = ref.thumbnail === undefined ? undefined : validateMediaAsset(ref.thumbnail, `${label}.thumbnail`, mediaKeyPrefix);
     const providerTask = ref.providerTask === undefined ? undefined : validateProviderTask(ref.providerTask, `${label}.providerTask`);
 
     if (intent === 'source_video') {
       if (!isVideoContentType(media.contentType)) throw new RequestValidationError('Invalid reference media', `${label}.media must be a video/mp4 source for source_video.`);
     } else if (intent === 'audio_reference') {
-      throw new RequestValidationError('Unsupported reference intent', 'audio_reference is reserved until Lucidio has existing audio media support.');
+      if (!isAudioContentType(media.contentType) && !isVideoContentType(media.contentType)) {
+        throw new RequestValidationError('Invalid reference media', `${label}.media must be audio (WAV/MP3) or video/mp4 for audio_reference.`);
+      }
     } else if (intent === 'sample_task') {
       if (!providerTask) throw new RequestValidationError('Invalid reference media', `${label}.providerTask is required for sample_task references.`);
       throw new RequestValidationError('Unsupported reference intent', 'sample_task references are not enabled for this first video pass.');
@@ -299,7 +393,7 @@ function validateVideoReferences(value: unknown[], model: ModelCatalogEntry, med
   const firstFrameCount = references.filter((reference) => reference.intent === 'first_frame').length;
   const lastFrameCount = references.filter((reference) => reference.intent === 'last_frame').length;
   const hasFrameIntent = firstFrameCount > 0 || lastFrameCount > 0;
-  const hasNonFrameIntent = references.some((reference) => reference.intent === 'image_reference' || reference.intent === 'source_video');
+  const hasNonFrameIntent = references.some((reference) => reference.intent === 'image_reference' || reference.intent === 'source_video' || reference.intent === 'audio_reference');
 
   if (firstFrameCount > 1 || lastFrameCount > 1) {
     throw new RequestValidationError('Invalid reference combination', 'At most one first_frame and one last_frame reference can be selected.');
@@ -308,7 +402,7 @@ function validateVideoReferences(value: unknown[], model: ModelCatalogEntry, med
     throw new RequestValidationError('Last frame requires a first frame', 'A last_frame reference must be paired with a first_frame reference.');
   }
   if (hasFrameIntent && hasNonFrameIntent) {
-    throw new RequestValidationError('Incompatible reference combination', 'first_frame and last_frame references cannot be combined with image_reference or source_video references.');
+    throw new RequestValidationError('Incompatible reference combination', 'first_frame and last_frame references cannot be combined with image_reference, source_video, or audio_reference references.');
   }
 
   const imageReferenceCount = references.filter((reference) => reference.intent === 'image_reference').length;
@@ -318,6 +412,10 @@ function validateVideoReferences(value: unknown[], model: ModelCatalogEntry, med
   const sourceVideoCount = references.filter((reference) => reference.intent === 'source_video').length;
   if (model.capabilities.maxReferenceVideos !== undefined && sourceVideoCount > model.capabilities.maxReferenceVideos) {
     throw new RequestValidationError('Too many reference videos', `${model.displayName} supports at most ${model.capabilities.maxReferenceVideos} reference video(s).`);
+  }
+  const audioReferenceCount = references.filter((reference) => reference.intent === 'audio_reference').length;
+  if (model.capabilities.maxReferenceAudios !== undefined && audioReferenceCount > model.capabilities.maxReferenceAudios) {
+    throw new RequestValidationError('Too many audio references', `${model.displayName} supports at most ${model.capabilities.maxReferenceAudios} audio reference(s).`);
   }
 
   return references;
@@ -336,11 +434,13 @@ function validateMediaAsset(value: unknown, label: string, mediaKeyPrefix: strin
   }
   const kind = media.kind === undefined ? kindForContentType(contentType) : mediaKind(media.kind, `${label}.kind`);
   const role = media.role === undefined ? undefined : mediaRole(media.role, `${label}.role`);
+  const size = numberValue(media.size, `${label}.size`);
+  if (size <= 0) throw new RequestValidationError('Invalid reference media', `${label}.size must be a positive number.`);
   return {
     provider: 'byteplus-tos',
     key,
     contentType,
-    size: numberValue(media.size, `${label}.size`),
+    size,
     createdAt: stringValue(media.createdAt, `${label}.createdAt`),
     kind,
     role,

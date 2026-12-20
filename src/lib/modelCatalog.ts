@@ -1,11 +1,10 @@
-import type { AppState, CatalogValue, GenerationControls, ModelCatalog, ModelCatalogCache, ModelCatalogEntry, OutputMode, ParameterDescriptor } from '../types';
+import type { AppState, CatalogValue, GenerationControls, ModelCatalog, ModelCatalogCache, ModelCatalogEntry, OutputMode, ParameterDescriptor, VideoExtensionOptions } from '../types';
 import { MODEL_CATALOG_TTL_MS } from './data';
 
 export type ParamPatch = Record<string, CatalogValue | undefined>;
 
 const DEFAULT_RATIOS = ['16:9', '9:16', '1:1', '4:3', '21:9'];
 const ADVANCED_PARAM_NAMES = [
-  'task',
   'quality',
   'service_tier',
   'watermark',
@@ -55,6 +54,53 @@ export function parameter(model: ModelCatalogEntry | null, name: string): Parame
 
 export function hasParameter(model: ModelCatalogEntry | null, name: string): boolean {
   return Boolean(parameter(model, name));
+}
+
+export function taskParameter(model: ModelCatalogEntry | null): ParameterDescriptor | null {
+  return parameter(model, 'task');
+}
+
+export function supportsVideoExtension(model: ModelCatalogEntry | null | undefined): boolean {
+  if (!model || model.modality !== 'video') return false;
+  if (!model.capabilities.tasks.includes('video-extension')) return false;
+  return Boolean(taskParameter(model)?.enum?.includes('extend'));
+}
+
+export function supportsAudioReference(model: ModelCatalogEntry | null | undefined): boolean {
+  if (!model || model.modality !== 'video') return false;
+  return Boolean(
+    model.capabilities.referenceIntents?.includes('audio_reference')
+    || model.capabilities.tasks.includes('audio-reference')
+  );
+}
+
+function normalizeExtensionOptions(
+  model: ModelCatalogEntry,
+  value?: Partial<VideoExtensionOptions>
+): VideoExtensionOptions {
+  const sourceMode = value?.sourceMode === 'full_video' ? 'full_video' : 'tail_5s';
+  const includeSourceAudio = sourceMode === 'tail_5s' && supportsAudioReference(model)
+    ? (value?.includeSourceAudio !== undefined ? Boolean(value.includeSourceAudio) : true)
+    : false;
+  return { sourceMode, includeSourceAudio };
+}
+
+export function resolveExtensionOptions(
+  model: ModelCatalogEntry | null | undefined,
+  ctl: Pick<GenerationControls, 'mode' | 'params' | 'extension'>
+): VideoExtensionOptions | undefined {
+  if (!model || ctl.mode !== 'video' || !supportsVideoExtension(model)) return undefined;
+  const taskParam = taskParameter(model);
+  const activeTask = String(ctl.params.task ?? taskParam?.default ?? taskParam?.enum?.[0] ?? '');
+  if (activeTask !== 'extend') return undefined;
+  return normalizeExtensionOptions(model, ctl.extension);
+}
+
+export function effectiveIncludeSourceAudio(
+  model: ModelCatalogEntry | null | undefined,
+  ctl: Pick<GenerationControls, 'mode' | 'params' | 'extension'>
+): boolean {
+  return Boolean(resolveExtensionOptions(model, ctl)?.includeSourceAudio);
 }
 
 export function supportsSeed(model: ModelCatalogEntry | null): boolean {
@@ -127,7 +173,8 @@ function normalizeParamValue(param: ParameterDescriptor, value: CatalogValue | u
 
 function normalizeParams(model: ModelCatalogEntry | null, params: Record<string, CatalogValue> | undefined, patch?: ParamPatch): Record<string, CatalogValue> {
   const next: Record<string, CatalogValue> = {};
-  for (const param of advancedParameters(model)) {
+  const managed = [...(taskParameter(model) ? [taskParameter(model)!] : []), ...advancedParameters(model)];
+  for (const param of managed) {
     const patched = patch && Object.prototype.hasOwnProperty.call(patch, param.name);
     const normalized = normalizeParamValue(param, patched ? patch[param.name] : params?.[param.name]);
     if (normalized !== undefined) next[param.name] = normalized;
@@ -176,9 +223,13 @@ export function normalizeControls(catalog: ModelCatalog | null, ctl: GenerationC
     } else {
       next.audio = false;
     }
+    next.extension = supportsVideoExtension(model)
+      ? normalizeExtensionOptions(model, patch.extension ?? ctl.extension)
+      : undefined;
   } else {
     next.camera = false;
     next.audio = false;
+    next.extension = undefined;
   }
 
   if (!supportsSeed(model)) next.seed = '';

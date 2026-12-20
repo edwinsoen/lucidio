@@ -25,6 +25,15 @@ export interface ParameterDescriptor {
   notes?: string;
 }
 
+export interface VideoExtensionInputSpec {
+  defaultTailSeconds?: number;
+  minSeconds?: number;
+  maxSeconds?: number;
+  fps?: number;
+  zeroRotation?: boolean;
+  exactResolutionByRatio?: Record<string, string>;
+}
+
 export interface ModelCapabilities {
   tasks: string[];
   resolutions?: string[];
@@ -37,10 +46,12 @@ export interface ModelCapabilities {
   videoFormat?: string;
   maxReferenceImages?: number;
   maxReferenceVideos?: number;
+  maxReferenceAudios?: number;
   maxOutputImages?: number;
   audio?: boolean;
   draft?: boolean;
   serviceTiers?: string[];
+  extensionInput?: VideoExtensionInputSpec;
 }
 
 export type ModelProvider = 'byteplus' | 'gemini' | 'openrouter';
@@ -90,6 +101,13 @@ export interface ModelOption {
   };
 }
 
+export type VideoExtensionSourceMode = 'tail_5s' | 'full_video';
+
+export interface VideoExtensionOptions {
+  sourceMode: VideoExtensionSourceMode;
+  includeSourceAudio?: boolean;
+}
+
 export interface GenerationControls {
   mode: OutputMode;
   modelId: string;
@@ -103,6 +121,7 @@ export interface GenerationControls {
   guidance: number;
   seed: number | '';
   params: Record<string, CatalogValue>;
+  extension?: VideoExtensionOptions;
 }
 
 export type GenerationStatus = 'local' | 'queued' | 'running' | 'uploading' | 'complete' | 'cancelled' | 'failed';
@@ -196,6 +215,7 @@ export interface Generation {
   guidance: number;
   seed: number | '';
   params?: Record<string, CatalogValue>;
+  extension?: VideoExtensionOptions;
   pal: number;
   preferred?: boolean;
   jobId?: string;

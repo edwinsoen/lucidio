@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { Generation, GenerationControls, ModelCatalog, ModelCatalogEntry } from '../types';
-import { normalizeControls, supportsAudio, supportsAudioToggle, supportsSeed } from './modelCatalog';
+import { fmtDur } from './data';
+import { isAudioAsset, normalizeAudioMimeType } from './generationMedia';
+import {
+  advancedParameters,
+  effectiveIncludeSourceAudio,
+  normalizeControls,
+  supportsAudio,
+  supportsAudioReference,
+  supportsAudioToggle,
+  supportsSeed,
+  supportsVideoExtension,
+  taskParameter
+} from './modelCatalog';
 import { referenceIntentOptions, resolveReferenceIntent, validateVideoReferenceCombination } from './referenceIntents';
 
 const seedanceModel: ModelCatalogEntry = {
@@ -62,14 +74,15 @@ const museModel: ModelCatalogEntry = {
   modality: 'video',
   endpoint: '/api/v1/videos',
   capabilities: {
-    tasks: ['text-to-video', 'multimodal-reference-to-video', 'video-modification', 'video-extension'],
+    tasks: ['text-to-video', 'multimodal-reference-to-video', 'video-modification', 'video-extension', 'audio-reference'],
     resolutions: ['720p'],
     aspectRatios: ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'],
     frameRates: [24],
     durationSeconds: { minimum: 4, maximum: 30 },
     maxReferenceImages: 20,
     maxReferenceVideos: 5,
-    referenceIntents: ['image_reference', 'source_video'],
+    maxReferenceAudios: 5,
+    referenceIntents: ['image_reference', 'source_video', 'audio_reference'],
     audio: true
   },
   parameters: [
@@ -133,28 +146,48 @@ describe('referenceIntents', () => {
     ]);
   });
 
-  it('coerces stale stored intents when switching between Wan 3.0 and Muse Video 2', () => {
+  it('offers audio_reference on video generations for Muse Video 2 and coerces stale stored intents', () => {
     assert.deepEqual(referenceIntentOptions(museModel, imageGeneration), ['image_reference']);
-    assert.deepEqual(referenceIntentOptions(museModel, videoGeneration), ['source_video', 'image_reference']);
+    assert.deepEqual(referenceIntentOptions(museModel, videoGeneration), ['source_video', 'audio_reference', 'image_reference']);
     assert.equal(resolveReferenceIntent(wanModel, imageGeneration, 'first_frame'), 'first_frame');
     assert.equal(resolveReferenceIntent(museModel, imageGeneration, 'first_frame'), 'image_reference');
+    assert.equal(resolveReferenceIntent(museModel, videoGeneration, 'audio_reference'), 'audio_reference');
   });
 
-  it('validates video reference combinations, task requirements, and caps before submitting', () => {
+  it('validates video reference combinations, task requirements, and audio caps including source audio', () => {
     assert.equal(validateVideoReferenceCombination([]), null);
     assert.equal(validateVideoReferenceCombination(['first_frame']), null);
     assert.equal(validateVideoReferenceCombination(['first_frame', 'last_frame']), null);
-    assert.equal(validateVideoReferenceCombination(['source_video', 'image_reference']), null);
+    assert.equal(validateVideoReferenceCombination(['source_video', 'image_reference', 'audio_reference']), null);
     assert.match(validateVideoReferenceCombination(['last_frame']) ?? '', /First frame/);
     assert.match(validateVideoReferenceCombination(['first_frame', 'first_frame']) ?? '', /at most one/i);
     assert.match(validateVideoReferenceCombination(['first_frame', 'source_video']) ?? '', /cannot be combined/i);
+    assert.match(validateVideoReferenceCombination(['first_frame', 'audio_reference']) ?? '', /cannot be combined/i);
     assert.match(validateVideoReferenceCombination(['first_frame', 'last_frame', 'image_reference']) ?? '', /cannot be combined/i);
     assert.match(validateVideoReferenceCombination(['image_reference'], { task: 'edit' }) ?? '', /exactly one Source video/);
     assert.equal(validateVideoReferenceCombination(['source_video', 'image_reference'], { task: 'edit', maxReferenceImages: 20, maxReferenceVideos: 5 }), null);
     assert.match(validateVideoReferenceCombination(['image_reference', 'image_reference'], { maxReferenceImages: 1, modelName: 'Test' }) ?? '', /at most 1 Image/);
+    assert.equal(
+      validateVideoReferenceCombination(['source_video', 'audio_reference', 'audio_reference', 'audio_reference', 'audio_reference'], {
+        task: 'extend',
+        maxReferenceAudios: 5,
+        includeSourceAudio: true,
+        modelName: 'Muse Video 2'
+      }),
+      null
+    );
+    assert.match(
+      validateVideoReferenceCombination(['source_video', 'audio_reference', 'audio_reference', 'audio_reference', 'audio_reference', 'audio_reference'], {
+        task: 'extend',
+        maxReferenceAudios: 5,
+        includeSourceAudio: true,
+        modelName: 'Muse Video 2'
+      }) ?? '',
+      /at most 5 Audio reference\(s\) \(including source audio\)/
+    );
   });
 
-  it('normalizes OpenRouter Muse Video 2 (locked audio, no seed) and Wan 3.0 (toggleable audio, seed) controls', () => {
+  it('normalizes OpenRouter Muse Video 2 extension controls, promoted task parameter, and Wan 3.0 controls', () => {
     const testCatalog: ModelCatalog = {
       provider: 'byteplus',
       updated: '2026-12-19',
@@ -179,6 +212,11 @@ describe('referenceIntents', () => {
     assert.equal(supportsAudio(museModel), true);
     assert.equal(supportsAudioToggle(museModel), false);
     assert.equal(supportsSeed(museModel), false);
+    assert.equal(supportsVideoExtension(museModel), true);
+    assert.equal(supportsAudioReference(museModel), true);
+    assert.equal(taskParameter(museModel)?.name, 'task');
+    assert.equal(advancedParameters(museModel).some((p) => p.name === 'task'), false, 'task should be promoted out of Advanced');
+    assert.equal(supportsVideoExtension(wanModel), false);
     assert.equal(supportsAudioToggle(wanModel), true);
     assert.equal(supportsSeed(wanModel), true);
 
@@ -187,11 +225,40 @@ describe('referenceIntents', () => {
     assert.equal(switchedToMuse.seed, '');
     assert.equal(switchedToMuse.res, '720p');
     assert.equal(switchedToMuse.params.task, 'generate');
+    assert.deepEqual(switchedToMuse.extension, { sourceMode: 'tail_5s', includeSourceAudio: true });
+    assert.equal(effectiveIncludeSourceAudio(museModel, switchedToMuse), false);
 
-    const switchedToWan = normalizeControls(testCatalog, switchedToMuse, { modelId: wanModel.id });
+    const extendTailMuse = normalizeControls(testCatalog, switchedToMuse, { params: { task: 'extend' } });
+    assert.equal(effectiveIncludeSourceAudio(museModel, extendTailMuse), true);
+    assert.equal(effectiveIncludeSourceAudio(museModel, { ...extendTailMuse, extension: undefined }), true);
+    assert.equal(effectiveIncludeSourceAudio(museModel, { ...extendTailMuse, extension: { sourceMode: 'tail_5s', includeSourceAudio: false } }), false);
+
+    const fullVideoMuse = normalizeControls(testCatalog, switchedToMuse, {
+      params: { task: 'extend' },
+      extension: { sourceMode: 'full_video', includeSourceAudio: true }
+    });
+    assert.equal(fullVideoMuse.params.task, 'extend');
+    assert.deepEqual(fullVideoMuse.extension, { sourceMode: 'full_video', includeSourceAudio: false });
+    assert.equal(effectiveIncludeSourceAudio(museModel, fullVideoMuse), false);
+
+    const switchedToWan = normalizeControls(testCatalog, fullVideoMuse, { modelId: wanModel.id });
     assert.equal(switchedToWan.audio, true);
+    assert.equal(switchedToWan.extension, undefined);
+    assert.equal(effectiveIncludeSourceAudio(wanModel, switchedToWan), false);
     const wanSilent = normalizeControls(testCatalog, switchedToWan, { audio: false, seed: 99 });
     assert.equal(wanSilent.audio, false);
     assert.equal(wanSilent.seed, 99);
+  });
+
+  it('formats durations >= 60s as M:SS and normalizes audio MIME variants', () => {
+    assert.equal(fmtDur(5), '0:05');
+    assert.equal(fmtDur(59.6), '1:00');
+    assert.equal(fmtDur(75), '1:15');
+    assert.equal(fmtDur(180), '3:00');
+    assert.equal(normalizeAudioMimeType('audio/vnd.wave; charset=binary'), 'audio/wav');
+    assert.equal(normalizeAudioMimeType('audio/x-wav'), 'audio/wav');
+    assert.equal(normalizeAudioMimeType('audio/mp3'), 'audio/mpeg');
+    assert.equal(normalizeAudioMimeType('audio/ogg'), null);
+    assert.equal(isAudioAsset({ ...imageGeneration.media!, kind: undefined, contentType: 'audio/vnd.wave; charset=binary' }), true);
   });
 });

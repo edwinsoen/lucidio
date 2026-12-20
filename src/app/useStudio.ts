@@ -2,15 +2,26 @@ import { useCallback, useMemo, useReducer, useRef, useState } from 'react';
 import type { Generation, GenerationControls, OutputMode, VideoReferenceIntent } from '../types';
 import type { GalleryViewMode } from '../state/uiReducer';
 import { buildDefaultState, makeId } from '../lib/data';
-import { firstModel, modelById, supportsLocalReferenceUpload, type ParamPatch } from '../lib/modelCatalog';
+import { isAudioAsset, isImageAsset, MAX_TOTAL_AUDIO_REFERENCE_BYTES, normalizeAudioMimeType } from '../lib/generationMedia';
+import { effectiveIncludeSourceAudio, firstModel, modelById, supportsAudioReference, supportsLocalReferenceUpload, type ParamPatch } from '../lib/modelCatalog';
+import { resolveReferenceIntent } from '../lib/referenceIntents';
 import { deleteGenerationThumbnails } from '../lib/thumbnailCache';
-import { activeProject, activeScene, generationIndex, previewNavigation, selectedReferenceGenerations } from '../state/studioSelectors';
+import { activeProject, activeScene, generationIndex, previewNavigation, scopedUploadedReferences, selectedReferenceGenerations } from '../state/studioSelectors';
 import { nextSequence, studioReducer, type StudioAction } from '../state/studioReducer';
 import { initialUiState, uiReducer } from '../state/uiReducer';
 import { useGenerationJobs } from './useGenerationJobs';
 import { useMediaUrls } from './useMediaUrls';
 import { useStudioBootstrap } from './useStudioBootstrap';
 import { api } from '../lib/api';
+
+function resolveUploadedAudioContentType(file: File): 'audio/wav' | 'audio/mpeg' | null {
+  const fromMime = normalizeAudioMimeType(file.type);
+  if (fromMime) return fromMime;
+  const lowerName = file.name.toLowerCase();
+  if (lowerName.endsWith('.wav')) return 'audio/wav';
+  if (lowerName.endsWith('.mp3')) return 'audio/mpeg';
+  return null;
+}
 
 export function useStudio() {
   const [state, dispatchStudio] = useReducer(studioReducer, undefined, buildDefaultState);
@@ -47,22 +58,63 @@ export function useStudio() {
   const [uploadingReference, setUploadingReference] = useState(false);
   const uploadingReferenceRef = useRef(false);
   const uploadReference = useCallback(async (file: File) => {
-    if (uploadingReferenceRef.current || !project || !scene || !currentModel || !supportsLocalReferenceUpload(currentModel)) return;
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size === 0 || file.size > 30 * 1024 * 1024) {
-      dispatchUi({ type: 'api-status', apiStatus: 'Choose a JPEG, PNG, or WebP image up to 30 MB.' });
-      return;
+    const canUploadImage = supportsLocalReferenceUpload(currentModel);
+    const canUploadAudio = supportsAudioReference(currentModel);
+    if (uploadingReferenceRef.current || !project || !scene || !currentModel || (!canUploadImage && !canUploadAudio)) return;
+
+    const sceneUploads = scopedUploadedReferences(state.uploadedReferences, project.id, scene.id);
+    let contentType: string;
+
+    if (canUploadImage) {
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size === 0 || file.size > 30 * 1024 * 1024) {
+        dispatchUi({ type: 'api-status', apiStatus: 'Choose a JPEG, PNG, or WebP image up to 30 MB.' });
+        return;
+      }
+      const selectedCount = refs.length + sceneUploads.filter((reference) => isImageAsset(reference.media)).length;
+      const maxReferences = currentModel.capabilities.maxReferenceImages ?? 10;
+      if (selectedCount >= maxReferences) {
+        dispatchUi({ type: 'api-status', apiStatus: `${currentModel.displayName} supports at most ${maxReferences} reference images.` });
+        return;
+      }
+      contentType = file.type;
+    } else {
+      const audioType = resolveUploadedAudioContentType(file);
+      if (!audioType || file.size === 0 || file.size > 30 * 1024 * 1024) {
+        dispatchUi({ type: 'api-status', apiStatus: 'Choose a WAV or MP3 audio file up to 30 MB.' });
+        return;
+      }
+      const uploadedAudioReferences = sceneUploads.filter((reference) => isAudioAsset(reference.media));
+      const maxAudios = currentModel.capabilities.maxReferenceAudios;
+      if (maxAudios !== undefined) {
+        const selectedAudioCount = refs.filter(
+          (generation) => resolveReferenceIntent(
+            currentModel,
+            generation,
+            state.referenceSelections?.find((selection) => selection.generationId === generation.id)?.intent
+          ) === 'audio_reference'
+        ).length + uploadedAudioReferences.length;
+        const includeSourceAudio = effectiveIncludeSourceAudio(currentModel, state.ctl);
+        if (selectedAudioCount + (includeSourceAudio ? 1 : 0) >= maxAudios) {
+          dispatchUi({
+            type: 'api-status',
+            apiStatus: `${currentModel.displayName} supports at most ${maxAudios} Audio reference(s)${includeSourceAudio ? ' (including source audio)' : ''}.`
+          });
+          return;
+        }
+      }
+      const uploadedAudioBytes = uploadedAudioReferences.reduce((sum, reference) => sum + (reference.media.size ?? 0), 0);
+      if (uploadedAudioBytes + file.size > MAX_TOTAL_AUDIO_REFERENCE_BYTES) {
+        dispatchUi({ type: 'api-status', apiStatus: 'Total audio reference size exceeds the 128 MiB limit.' });
+        return;
+      }
+      contentType = audioType;
     }
-    const selectedCount = refs.length + (state.uploadedReferences ?? []).filter((reference) => reference.projectId === project.id && (!reference.sceneId || reference.sceneId === scene.id)).length;
-    const maxReferences = currentModel.capabilities.maxReferenceImages ?? 10;
-    if (selectedCount >= maxReferences) {
-      dispatchUi({ type: 'api-status', apiStatus: `${currentModel.displayName} supports at most ${maxReferences} reference images.` });
-      return;
-    }
+
     uploadingReferenceRef.current = true;
     setUploadingReference(true);
     dispatchUi({ type: 'api-status', apiStatus: '' });
     try {
-      const media = await api.uploadReference(currentModel.id, file);
+      const media = await api.uploadReference(currentModel.id, file, contentType);
       dispatchStudio({ type: 'add-uploaded-reference', reference: { id: crypto.randomUUID(), projectId: project.id, sceneId: scene.id, name: file.name, media } });
     } catch (error) {
       dispatchUi({ type: 'api-status', apiStatus: `Reference upload failed: ${error instanceof Error ? error.message : String(error)}` });
@@ -70,7 +122,7 @@ export function useStudio() {
       uploadingReferenceRef.current = false;
       setUploadingReference(false);
     }
-  }, [currentModel, project, scene, refs.length, state.uploadedReferences]);
+  }, [currentModel, project, scene, refs, state.ctl.mode, state.ctl.extension, state.ctl.params.task, state.referenceSelections, state.uploadedReferences]);
   const generatingRef = useRef(false);
 
   const runGenerate = useCallback(async () => {
@@ -140,6 +192,8 @@ export function useStudio() {
     void retryGeneration(generationId);
   }, [retryGeneration]);
 
+  const scopedUploads = scopedUploadedReferences(state.uploadedReferences, project?.id, scene?.id);
+
   return {
     headerProps: {
       projects: state.projects,
@@ -158,8 +212,10 @@ export function useStudio() {
       currentModel,
       references: refs,
       uploadedReferences: supportsLocalReferenceUpload(currentModel)
-        ? (state.uploadedReferences ?? []).filter((reference) => reference.projectId === project?.id && (!reference.sceneId || reference.sceneId === scene?.id))
-        : [],
+        ? scopedUploads.filter((reference) => isImageAsset(reference.media))
+        : supportsAudioReference(currentModel)
+          ? scopedUploads.filter((reference) => isAudioAsset(reference.media))
+          : [],
       uploadingReference,
       referenceSelections: state.referenceSelections ?? [],
       mediaUrls,

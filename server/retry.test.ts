@@ -118,6 +118,7 @@ describe('server retry utility', () => {
     assert.equal(isTransientError(new VideoProviderError('content policy')), false);
     assert.equal(isTransientError(new RequestValidationError('bad', 'details')), false);
     assert.equal(isTransientError(new Error('BytePlus video download exceeded configured size limit.')), false);
+    assert.equal(isTransientError(new Error('BytePlus TOS head response did not include a valid content-length header.')), false);
     assert.equal(isTransientError(new Error('BytePlus TOS upload timed out.')), true);
 
     assert.equal(isRetryablePostGenError(new Error('unexpected socket error')), true);

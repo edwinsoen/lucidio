@@ -1,12 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
-import { Plus, X } from 'lucide-react';
+import { Plus, Volume2, X } from 'lucide-react';
 import type { Generation, GenerationControls, GenerationReferenceSelection, ModelCatalog, ModelCatalogEntry, OutputMode, UploadedReference, VideoReferenceIntent } from '../types';
 import { api } from '../lib/api';
 import { mediaUrlFromCache, type MediaUrlCache, type ResolveMediaUrl } from '../app/useMediaUrls';
-import { palStyle } from '../lib/data';
-import { advancedParameters, modeLabel, modelsForMode, supportsAudio, supportsAudioToggle, supportsCamera, supportsGuidance, supportsLocalReferenceUpload, supportsSeed } from '../lib/modelCatalog';
+import { fmtDur, palStyle } from '../lib/data';
+import {
+  advancedParameters,
+  effectiveIncludeSourceAudio,
+  modeLabel,
+  modelsForMode,
+  supportsAudio,
+  supportsAudioReference,
+  supportsAudioToggle,
+  supportsCamera,
+  supportsGuidance,
+  supportsLocalReferenceUpload,
+  supportsSeed,
+  supportsVideoExtension,
+  taskParameter
+} from '../lib/modelCatalog';
 import type { ParamPatch } from '../lib/modelCatalog';
-import { mediaUrlCacheKey, previewAssetRole } from '../lib/generationMedia';
+import { isAudioAsset, mediaUrlCacheKey, previewAssetRole } from '../lib/generationMedia';
 import { referenceIntentLabel, referenceIntentOptions, resolveReferenceIntent } from '../lib/referenceIntents';
 import { useRecoveringMediaUrl } from '../lib/useRecoveringMediaUrl';
 import { AdvancedParamField, DurationControl, SelectOrText, Toggle } from './controls';
@@ -35,11 +49,25 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
   onResolveMediaUrl: ResolveMediaUrl;
 }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const canUploadReference = supportsLocalReferenceUpload(currentModel);
+  const canUploadImage = supportsLocalReferenceUpload(currentModel);
+  const canAudioRef = supportsAudioReference(currentModel);
+  const canUploadReference = canUploadImage || canAudioRef;
   const imageModels = modelsForMode(catalog, 'image');
   const videoModels = modelsForMode(catalog, 'video');
   const modelOptions = modelsForMode(catalog, controls.mode);
   const isVideo = controls.mode === 'video';
+  const taskParam = isVideo ? taskParameter(currentModel) : null;
+  const activeTask = taskParam ? String(controls.params.task ?? taskParam.default ?? taskParam.enum?.[0] ?? 'generate') : undefined;
+  const canExtend = supportsVideoExtension(currentModel);
+  const isExtendTask = isVideo && canExtend && activeTask === 'extend';
+  const extSpec = currentModel?.capabilities.extensionInput;
+  const extTailSeconds = extSpec?.defaultTailSeconds ?? 5;
+  const extRangeLabel = extSpec?.minSeconds !== undefined && extSpec?.maxSeconds !== undefined
+    ? `${extSpec.minSeconds}–${extSpec.maxSeconds}s clip`
+    : 'Full clip';
+  const extSourceMode = controls.extension?.sourceMode ?? 'tail_5s';
+  const extIncludeSourceAudio = effectiveIncludeSourceAudio(currentModel, controls);
+
   const ratioOptions = currentModel?.capabilities.aspectRatios ?? [];
   const resolutionOptions = currentModel?.capabilities.resolutions ?? [];
   const fpsOptions = currentModel?.capabilities.frameRates ?? [];
@@ -50,20 +78,188 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
   const canCamera = supportsCamera(currentModel);
   const canAudio = supportsAudio(currentModel);
   const canToggleAudio = supportsAudioToggle(currentModel);
-  const ratioFollowsFirstFrame = isVideo && currentModel?.provider === 'byteplus' && references.some((generation) => {
-    const intent = resolveReferenceIntent(currentModel, generation, referenceSelections.find((selection) => selection.generationId === generation.id)?.intent);
-    return intent === 'first_frame' || intent === 'last_frame';
-  });
+
+  const resolvedRefEntries = references.map((generation) => ({
+    generation,
+    intent: resolveReferenceIntent(
+      currentModel,
+      generation,
+      referenceSelections.find((selection) => selection.generationId === generation.id)?.intent
+    )
+  }));
+
+  const ratioFollowsFirstFrame = isVideo && currentModel?.provider === 'byteplus' && resolvedRefEntries.some(
+    ({ intent }) => intent === 'first_frame' || intent === 'last_frame'
+  );
+
+  const sourceVideoGeneration = isExtendTask
+    ? resolvedRefEntries.find(({ intent }) => intent === 'source_video')?.generation
+    : undefined;
+  const sourceVideoSilent = Boolean(sourceVideoGeneration && sourceVideoGeneration.audio === false);
+  const sourceVideoMismatchRatio = sourceVideoGeneration
+    && sourceVideoGeneration.ratio
+    && sourceVideoGeneration.ratio !== controls.ratio
+    && ratioOptions.includes(sourceVideoGeneration.ratio)
+    ? sourceVideoGeneration.ratio
+    : null;
+
+  // Deterministic @ImageN / @AudioN tags matching backend prepareVideoJobReferences ordering.
+  const showTagBadges = isVideo && canAudioRef;
+  const refTags = new Map<string, string>();
+  const uploadedTags = new Map<string, string>();
+  if (showTagBadges) {
+    let imageIdx = 0;
+    let audioIdx = extIncludeSourceAudio ? 1 : 0;
+    for (const { generation, intent } of resolvedRefEntries) {
+      if (intent === 'image_reference') refTags.set(generation.id, `@Image${++imageIdx}`);
+      else if (intent === 'audio_reference') refTags.set(generation.id, `@Audio${++audioIdx}`);
+    }
+    for (const uploaded of uploadedReferences) {
+      if (isAudioAsset(uploaded.media)) uploadedTags.set(uploaded.id, `@Audio${++audioIdx}`);
+    }
+  }
+
   return (
     <aside className={`sidebar ${composerOpen ? 'composer-open' : ''}`}>
       <div className="composer-head"><strong>Create</strong><button onClick={onCloseComposer} aria-label="Close create form"><X size={18} strokeWidth={2.2} /></button></div>
       <div className="sidebar-scroll">
         <section className="field"><div className="label-row"><span>Output</span></div><div className="segment"><button className={!isVideo ? 'selected' : ''} disabled={!imageModels.length} onClick={() => onSetMode('image')}>Image</button><button className={isVideo ? 'selected' : ''} disabled={!videoModels.length} title={videoModels.length ? 'Generate video with configured video models' : 'No configured video models available'} onClick={() => onSetMode('video')}>Video</button></div></section>
         <section className="field"><label>Model</label>{modelOptions.length ? <SelectOrText value={controls.modelId} options={modelOptions.map((model) => model.id)} labelFor={(id) => modelOptions.find((model) => model.id === id)?.displayName ?? String(id)} onChange={(modelId) => onControls({ modelId })} /> : <div className="empty-ref">No {modeLabel(controls.mode).toLowerCase()} models available.</div>}</section>
+        {taskParam?.enum && taskParam.enum.length > 0 && (
+          <section className="field">
+            <div className="label-row"><label>Task</label></div>
+            <div className="segment">
+              {taskParam.enum.map((option) => {
+                const value = String(option);
+                const selected = activeTask === value;
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    className={selected ? 'selected' : ''}
+                    onClick={() => onControls({ params: { task: option } })}
+                  >
+                    {value.charAt(0).toUpperCase() + value.slice(1)}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+        {isExtendTask && (
+          <section className="field extension-panel">
+            <div className="label-row">
+              <label>Extension reference</label>
+              <small className="accent">{extSourceMode === 'tail_5s' ? 'Suggested' : extRangeLabel}</small>
+            </div>
+            <div className="segment">
+              <button
+                type="button"
+                className={extSourceMode === 'tail_5s' ? 'selected' : ''}
+                onClick={() => { if (extSourceMode !== 'tail_5s') onControls({ extension: { sourceMode: 'tail_5s', includeSourceAudio: canAudioRef } }); }}
+              >
+                {extTailSeconds}s tail
+              </button>
+              <button
+                type="button"
+                className={extSourceMode === 'full_video' ? 'selected' : ''}
+                onClick={() => { if (extSourceMode !== 'full_video') onControls({ extension: { sourceMode: 'full_video', includeSourceAudio: false } }); }}
+              >
+                Full video
+              </button>
+            </div>
+            {extSourceMode === 'tail_5s' && canAudioRef && (
+              <Toggle
+                label="Source audio (@Audio1)"
+                enabled
+                checked={extIncludeSourceAudio}
+                onToggle={() => onControls({ extension: { sourceMode: 'tail_5s', includeSourceAudio: !extIncludeSourceAudio } })}
+              />
+            )}
+            <small className="extension-hint">
+              {extSourceMode === 'tail_5s'
+                ? (extIncludeSourceAudio
+                  ? (sourceVideoSilent
+                    ? 'Selected source video was generated without audio; turn off Source audio if attaching other audio references.'
+                    : `Uses the last ${extTailSeconds}s to lower input cost and prevent earlier-act bleed, while attaching full source audio as @Audio1.`)
+                  : `Uses the last ${extTailSeconds}s of the source video to lower input cost and preserve final-frame motion.`)
+                : `Sends the full source clip (normalized to model specs); higher input cost than ${extTailSeconds}s tail.`}
+            </small>
+          </section>
+        )}
         <section className="field"><div className="label-row"><label>Prompt</label><small>{controls.prompt.length} chars</small></div><textarea rows={4} value={controls.prompt} placeholder="Describe the shot…" onChange={(event) => onControls({ prompt: event.target.value })} /></section>
-        <section className="field"><div className="label-row"><label>References</label><small>{references.length + uploadedReferences.length} selected</small></div>{references.length || uploadedReferences.length ? <div className="refs">{references.map((generation) => <ReferenceThumb key={generation.id} currentModel={currentModel} generation={generation} selectedIntent={resolveReferenceIntent(currentModel, generation, referenceSelections.find((selection) => selection.generationId === generation.id)?.intent)} mediaUrl={mediaUrlFromCache(mediaUrls, mediaUrlCacheKey(generation, previewAssetRole(generation), 'thumbnail'))} onResolveMediaUrl={onResolveMediaUrl} onReferenceIntent={onReferenceIntent} onRemoveRef={onRemoveRef} />)}{uploadedReferences.map((reference) => <UploadedReferenceThumb key={reference.id} reference={reference} onRemove={onRemoveUploadedReference} />)}</div> : <div className="empty-ref">{canUploadReference ? 'Add an image from your device or select a completed generation.' : 'Select completed generated media to use as a reference here. Video models can use image thumbnails, first/last frames, or source videos when supported.'}</div>}{canUploadReference && <><input ref={fileInputRef} className="reference-file-input" type="file" accept="image/jpeg,image/png,image/webp" aria-label="Choose local reference image" onChange={(event) => { const file = event.target.files?.[0]; if (file) onUploadReference(file); event.target.value = ''; }} /><button type="button" className="add-local-reference" disabled={uploadingReference} onClick={() => fileInputRef.current?.click()}><Plus size={15} />{uploadingReference ? 'Uploading reference…' : 'Add from device'}</button></>}</section>
+        <section className="field">
+          <div className="label-row"><label>References</label><small>{references.length + uploadedReferences.length} selected</small></div>
+          {references.length || uploadedReferences.length ? (
+            <div className="refs">
+              {resolvedRefEntries.map(({ generation, intent }) => (
+                <ReferenceThumb
+                  key={generation.id}
+                  currentModel={currentModel}
+                  generation={generation}
+                  selectedIntent={intent}
+                  tagBadge={refTags.get(generation.id)}
+                  mediaUrl={mediaUrlFromCache(mediaUrls, mediaUrlCacheKey(generation, previewAssetRole(generation), 'thumbnail'))}
+                  onResolveMediaUrl={onResolveMediaUrl}
+                  onReferenceIntent={onReferenceIntent}
+                  onRemoveRef={onRemoveRef}
+                />
+              ))}
+              {uploadedReferences.map((reference) => (
+                <UploadedReferenceThumb
+                  key={reference.id}
+                  reference={reference}
+                  tagBadge={uploadedTags.get(reference.id)}
+                  onRemove={onRemoveUploadedReference}
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="empty-ref">
+              {canUploadImage
+                ? 'Add an image from your device or select a completed generation.'
+                : canAudioRef
+                  ? 'Select completed generated media as a reference (source video, audio, or image), or upload a WAV/MP3 audio reference.'
+                  : 'Select completed generated media to use as a reference here. Video models can use image thumbnails, first/last frames, or source videos when supported.'}
+            </div>
+          )}
+          {canUploadReference && (
+            <>
+              <input
+                ref={fileInputRef}
+                className="reference-file-input"
+                type="file"
+                accept={canUploadImage ? 'image/jpeg,image/png,image/webp' : 'audio/wav,audio/x-wav,audio/mpeg,.wav,.mp3'}
+                aria-label={canUploadImage ? 'Choose local reference image' : 'Choose local audio reference'}
+                onChange={(event) => { const file = event.target.files?.[0]; if (file) onUploadReference(file); event.target.value = ''; }}
+              />
+              <button type="button" className="add-local-reference" disabled={uploadingReference} onClick={() => fileInputRef.current?.click()}>
+                <Plus size={15} />
+                {uploadingReference ? 'Uploading reference…' : canUploadImage ? 'Add from device' : 'Add audio (WAV/MP3)'}
+              </button>
+            </>
+          )}
+        </section>
         <div className="rule" />
-        {ratioOptions.length > 0 && <section className="field"><div className="label-row"><label>Aspect ratio</label>{ratioFollowsFirstFrame && <small>Follows first frame</small>}</div><div className="chips">{ratioOptions.map((ratio) => { const selected = ratioFollowsFirstFrame ? ratio === 'adaptive' : controls.ratio === ratio; return <button key={ratio} className={selected ? 'selected' : ''} disabled={ratioFollowsFirstFrame && ratio !== 'adaptive'} onClick={() => onControls({ ratio })}>{ratio}</button>; })}</div></section>}
+        {ratioOptions.length > 0 && (
+          <section className="field">
+            <div className="label-row">
+              <label>Aspect ratio</label>
+              {ratioFollowsFirstFrame && <small>Follows first frame</small>}
+              {!ratioFollowsFirstFrame && sourceVideoMismatchRatio && (
+                <button type="button" className="match-ratio-btn" onClick={() => onControls({ ratio: sourceVideoMismatchRatio })}>
+                  Match source ({sourceVideoMismatchRatio})
+                </button>
+              )}
+            </div>
+            <div className="chips">
+              {ratioOptions.map((ratio) => {
+                const selected = ratioFollowsFirstFrame ? ratio === 'adaptive' : controls.ratio === ratio;
+                return <button key={ratio} className={selected ? 'selected' : ''} disabled={ratioFollowsFirstFrame && ratio !== 'adaptive'} onClick={() => onControls({ ratio })}>{ratio}</button>;
+              })}
+            </div>
+          </section>
+        )}
         {resolutionOptions.length > 0 && <div className="split"><section className="field"><label>Resolution</label><SelectOrText value={controls.res} options={resolutionOptions} onChange={(res) => onControls({ res })} /></section>{isVideo && fpsOptions.length > 0 && <section className="field"><label>Frame rate</label><SelectOrText value={controls.fps} options={fpsOptions} labelFor={(fps) => `${fps} fps`} onChange={(fps) => onControls({ fps: Number(fps) })} /></section>}</div>}
         {isVideo && duration && <DurationControl duration={duration} value={controls.length} onChange={(length) => onControls({ length })} />}
         {isVideo && canCamera && <Toggle label="Camera motion" enabled checked={controls.camera} onToggle={() => onControls({ camera: !controls.camera })} />}
@@ -78,9 +274,11 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
   );
 }
 
-function UploadedReferenceThumb({ reference, onRemove }: { reference: UploadedReference; onRemove: (id: string) => void }) {
+function UploadedReferenceThumb({ reference, tagBadge, onRemove }: { reference: UploadedReference; tagBadge?: string; onRemove: (id: string) => void }) {
+  const isAudio = isAudioAsset(reference.media);
   const [url, setUrl] = useState<string>();
   useEffect(() => {
+    if (isAudio) return;
     let cancelled = false;
     let objectUrl: string | undefined;
     void api.thumbnail({ key: reference.media.key, contentType: reference.media.contentType }).then((blob) => {
@@ -89,14 +287,32 @@ function UploadedReferenceThumb({ reference, onRemove }: { reference: UploadedRe
       setUrl(objectUrl);
     }).catch(() => undefined);
     return () => { cancelled = true; if (objectUrl) URL.revokeObjectURL(objectUrl); };
-  }, [reference.media.key, reference.media.contentType]);
-  return <div className="ref-item"><div className="ref-thumb">{url && <img className="media-img" src={url} alt={reference.name} />}<button onClick={() => onRemove(reference.id)} aria-label={`Remove ${reference.name}`}><X size={12} strokeWidth={2.5} /></button></div><small className="ref-intent-label" title={reference.name}>{reference.name}</small></div>;
+  }, [isAudio, reference.media.key, reference.media.contentType]);
+  return (
+    <div className="ref-item">
+      <div className={isAudio ? 'ref-thumb ref-audio-tile' : 'ref-thumb'}>
+        {!isAudio && url && <img className="media-img" src={url} alt={reference.name} />}
+        {isAudio && (
+          <div className="ref-audio-content" aria-hidden="true">
+            <Volume2 size={20} strokeWidth={2} />
+            {reference.media.durationSeconds !== undefined && (
+              <span>{fmtDur(Math.max(1, Math.round(reference.media.durationSeconds)))}</span>
+            )}
+          </div>
+        )}
+        {tagBadge && <span className="ref-tag-badge">{tagBadge}</span>}
+        <button onClick={() => onRemove(reference.id)} aria-label={`Remove ${reference.name}`}><X size={12} strokeWidth={2.5} /></button>
+      </div>
+      <small className="ref-intent-label" title={reference.name}>{reference.name}</small>
+    </div>
+  );
 }
 
-export function ReferenceThumb({ currentModel, generation, selectedIntent, mediaUrl, onResolveMediaUrl, onReferenceIntent, onRemoveRef }: {
+export function ReferenceThumb({ currentModel, generation, selectedIntent, tagBadge, mediaUrl, onResolveMediaUrl, onReferenceIntent, onRemoveRef }: {
   currentModel: ModelCatalogEntry | null;
   generation: Generation;
   selectedIntent: VideoReferenceIntent | null;
+  tagBadge?: string;
   mediaUrl?: string;
   onResolveMediaUrl: ResolveMediaUrl;
   onReferenceIntent: (id: string, intent: VideoReferenceIntent) => void;
@@ -108,5 +324,21 @@ export function ReferenceThumb({ currentModel, generation, selectedIntent, media
   useEffect(() => {
     if (generation.media && !mediaUrl) void onResolveMediaUrl(generation, 'thumbnail', role);
   }, [generation.id, generation.media?.key, mediaUrl, onResolveMediaUrl, role]);
-  return <div className="ref-item"><div className="ref-thumb" style={palStyle(generation.pal)}>{thumbnailMedia.visibleUrl && <img className="media-img" src={thumbnailMedia.visibleUrl} alt="Reference" onError={thumbnailMedia.onError} />}{generation.type === 'video' && <i className="play mini" aria-hidden="true" />}<button onClick={() => onRemoveRef(generation.id)} aria-label="Remove reference"><X size={12} strokeWidth={2.5} /></button></div>{options.length > 1 ? <select className="ref-intent" value={selectedIntent ?? options[0]} onChange={(event) => onReferenceIntent(generation.id, event.target.value as VideoReferenceIntent)}>{options.map((intent) => <option key={intent} value={intent}>{referenceIntentLabel(intent)}</option>)}</select> : <small className="ref-intent-label">{selectedIntent ? referenceIntentLabel(selectedIntent) : 'Unsupported'}</small>}</div>;
+  return (
+    <div className="ref-item">
+      <div className="ref-thumb" style={palStyle(generation.pal)}>
+        {thumbnailMedia.visibleUrl && <img className="media-img" src={thumbnailMedia.visibleUrl} alt="Reference" onError={thumbnailMedia.onError} />}
+        {generation.type === 'video' && <i className="play mini" aria-hidden="true" />}
+        {tagBadge && <span className="ref-tag-badge">{tagBadge}</span>}
+        <button onClick={() => onRemoveRef(generation.id)} aria-label="Remove reference"><X size={12} strokeWidth={2.5} /></button>
+      </div>
+      {options.length > 1 ? (
+        <select className="ref-intent" value={selectedIntent ?? options[0]} onChange={(event) => onReferenceIntent(generation.id, event.target.value as VideoReferenceIntent)}>
+          {options.map((intent) => <option key={intent} value={intent}>{referenceIntentLabel(intent)}</option>)}
+        </select>
+      ) : (
+        <small className="ref-intent-label">{selectedIntent ? referenceIntentLabel(selectedIntent) : 'Unsupported'}</small>
+      )}
+    </div>
+  );
 }

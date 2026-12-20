@@ -139,6 +139,74 @@ describe('OpenRouterVideoAdapter (/api/v1/videos)', () => {
     assert.equal(contentReq?.auth, 'Bearer test-openrouter-secret');
   });
 
+  it('sends meta/muse-video-2 task=extend with video_url, image_url, and ordered audio_url references and omits rejected fields', async () => {
+    const mp4 = Buffer.from('muse-video-2-extended-mp4');
+    let postBody: Record<string, unknown> | undefined;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === 'https://openrouter.example.test/api/v1/videos' && init?.method === 'POST') {
+        postBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonResponse({
+          id: 'gen-vid-ext-1',
+          polling_url: 'https://openrouter.example.test/api/v1/videos/gen-vid-ext-1',
+          status: 'pending'
+        }, 202);
+      }
+      if (url === 'https://openrouter.example.test/api/v1/videos/gen-vid-ext-1') {
+        return jsonResponse({
+          id: 'gen-vid-ext-1',
+          status: 'completed',
+          output: { duration: 10 },
+          unsigned_urls: ['https://openrouter.example.test/api/v1/videos/gen-vid-ext-1/content?index=0']
+        });
+      }
+      if (url === 'https://openrouter.example.test/api/v1/videos/gen-vid-ext-1/content?index=0') {
+        return new Response(mp4, { status: 200, headers: { 'content-type': 'video/mp4' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const adapter = new OpenRouterVideoAdapter(openRouterConfig, fetchImpl, {
+      pollIntervalMs: 1,
+      pollTimeoutMs: 500,
+      extractThumbnail: stubThumbnail,
+      retryPolicy: fastRetry,
+      pollRetryPolicy: fastRetry
+    });
+    const result = await adapter.generate({
+      model: model('meta/muse-video-2'),
+      endpointId: 'meta/muse-video-2',
+      prompt: 'The previous video is the input video. Continue it seamlessly from its last frame with @Image1 and @Audio1.',
+      params: { resolution: '720p', ratio: '16:9', duration: 10, task: 'extend' },
+      references: [
+        { generationId: 'vid-1', intent: 'source_video', url: 'https://tos.example.test/tail5s.mp4', contentType: 'video/mp4', kind: 'video' },
+        { generationId: 'img-1', intent: 'image_reference', url: 'https://tos.example.test/char.png', contentType: 'image/png', kind: 'image' },
+        { generationId: 'vid-1:audio', intent: 'audio_reference', url: 'https://tos.example.test/source.wav', contentType: 'audio/wav', kind: 'audio' },
+        { generationId: 'aud-2', intent: 'audio_reference', url: 'https://tos.example.test/voice.mp3', contentType: 'audio/mpeg', kind: 'audio' }
+      ]
+    });
+
+    assert.deepEqual(result.video.bytes, mp4);
+    assert.equal(result.video.durationSeconds, 10);
+    assert.deepEqual(postBody, {
+      model: 'meta/muse-video-2',
+      prompt: 'The previous video is the input video. Continue it seamlessly from its last frame with @Image1 and @Audio1.',
+      resolution: '720p',
+      aspect_ratio: '16:9',
+      duration: 10,
+      task: 'extend',
+      input_references: [
+        { type: 'video_url', video_url: { url: 'https://tos.example.test/tail5s.mp4' } },
+        { type: 'image_url', image_url: { url: 'https://tos.example.test/char.png' } },
+        { type: 'audio_url', audio_url: { url: 'https://tos.example.test/source.wav' } },
+        { type: 'audio_url', audio_url: { url: 'https://tos.example.test/voice.mp3' } }
+      ]
+    });
+    assert.equal('frame_images' in (postBody ?? {}), false);
+    assert.equal('generate_audio' in (postBody ?? {}), false);
+    assert.equal('seed' in (postBody ?? {}), false);
+  });
+
   it('runs alibaba/wan-3.0 with frame_images, seed, and generate_audio=false through the same adapter', async () => {
     const mp4 = Buffer.from('wan-3-0-mp4');
     let postBody: Record<string, unknown> | undefined;

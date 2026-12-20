@@ -1,14 +1,8 @@
-import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import ffmpegStatic from 'ffmpeg-static';
 import sharp from 'sharp';
-
-// ffmpeg-static ships a CommonJS module whose export is the binary path string; under
-// NodeNext the default import is typed as the module namespace, so normalize it here.
-const ffmpegPath = ffmpegStatic as unknown as string | null;
+import { defaultFfmpegPath, runFfmpeg, withTempDir } from './ffmpeg.js';
 
 const THUMBNAIL_MAX_EDGE_PX = 320;
 const THUMBNAIL_WEBP_QUALITY = 78;
@@ -42,42 +36,34 @@ export async function extractVideoThumbnail(mp4Bytes: Buffer): Promise<VideoThum
 }
 
 async function extractFirstFramePng(mp4Bytes: Buffer): Promise<Buffer> {
-  if (!ffmpegPath) throw new Error('ffmpeg-static binary path is unavailable.');
+  const ffmpeg = defaultFfmpegPath;
+  if (!ffmpeg) throw new Error('ffmpeg-static binary path is unavailable.');
   // Write to a temp file: MP4 first-frame extraction is unreliable over a non-seekable stdin pipe.
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lucidio-thumb-'));
-  const input = path.join(dir, `${randomBytes(8).toString('hex')}.mp4`);
-  try {
+  return withTempDir('lucidio-thumb-', async (dir) => {
+    const input = path.join(dir, `${randomBytes(8).toString('hex')}.mp4`);
     await fs.writeFile(input, mp4Bytes);
-    return await runFfmpegFirstFrame(ffmpegPath, input);
-  } finally {
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
-}
-
-function runFfmpegFirstFrame(binary: string, inputPath: string): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const args = ['-nostdin', '-loglevel', 'error', '-i', inputPath, '-frames:v', '1', '-f', 'image2', '-c:v', 'png', 'pipe:1'];
-    const child = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    const chunks: Buffer[] = [];
-    const errChunks: Buffer[] = [];
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error('Video thumbnail extraction timed out.'));
-    }, FFMPEG_TIMEOUT_MS);
-    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => errChunks.push(chunk));
-    child.on('error', (error) => {
-      clearTimeout(timer);
-      reject(new Error(`Video thumbnail extraction failed to start: ${error instanceof Error ? error.message : String(error)}`));
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      const output = Buffer.concat(chunks);
-      if (code !== 0 || output.length === 0) {
-        const detail = Buffer.concat(errChunks).toString('utf8').slice(0, 300).trim();
-        return reject(new Error(`Video thumbnail extraction failed (exit ${code ?? 'null'})${detail ? `: ${detail}` : ''}.`));
-      }
-      resolve(output);
-    });
+    const maxDecodeEdge = THUMBNAIL_MAX_EDGE_PX * 2;
+    const result = await runFfmpeg(
+      ffmpeg,
+      [
+        '-nostdin',
+        '-loglevel',
+        'error',
+        '-i',
+        input,
+        '-frames:v',
+        '1',
+        '-vf',
+        `scale='min(${maxDecodeEdge},iw)':'min(${maxDecodeEdge},ih)':force_original_aspect_ratio=decrease`,
+        '-f',
+        'image2',
+        '-c:v',
+        'png',
+        'pipe:1'
+      ],
+      { timeoutMs: FFMPEG_TIMEOUT_MS, captureStdout: true, maxStdoutBytes: 20 * 1024 * 1024, label: 'Video thumbnail extraction' }
+    );
+    if (result.stdout.length === 0) throw new Error('Video thumbnail extraction produced empty output.');
+    return result.stdout;
   });
 }

@@ -1,4 +1,4 @@
-import type { AppState, Generation, Project, Scene } from '../types';
+import type { AppState, Generation, Project, Scene, UploadedReference } from '../types';
 
 export interface GenerationEntry {
   generation: Generation;
@@ -36,6 +36,15 @@ export function generationIndex(state: AppState): Map<string, GenerationEntry> {
 
 export function selectedReferenceGenerations(state: AppState, entries = generationIndex(state)): Generation[] {
   return state.refIds.map((id) => entries.get(id)?.generation).filter((item): item is Generation => Boolean(item));
+}
+
+export function scopedUploadedReferences(
+  uploads: UploadedReference[] | undefined,
+  projectId: string | null | undefined,
+  sceneId: string | null | undefined
+): UploadedReference[] {
+  if (!projectId) return [];
+  return (uploads ?? []).filter((reference) => reference.projectId === projectId && (!reference.sceneId || reference.sceneId === sceneId));
 }
 
 export function previewNavigation(previewGenId: string | null, entries: Map<string, GenerationEntry>): PreviewNavigation {

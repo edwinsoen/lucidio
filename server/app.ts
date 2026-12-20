@@ -19,10 +19,23 @@ import { GeminiOmniFlashAdapter } from './provider/geminiOmniFlashAdapter.js';
 import { OpenRouterVideoAdapter } from './provider/openRouterVideoAdapter.js';
 import type { ImageGenerationAdapter } from './provider/imageAdapter.js';
 import { VideoProviderError, type CompletedVideoTask, type VideoGenerationAdapter, type VideoReferenceInput } from './provider/videoAdapter.js';
+import { defaultVideoPreprocessor, InvalidMediaError, WAV_HEADER_BYTES, type VideoPreprocessor } from './provider/videoPreprocessing.js';
 import { endpointRefForModel, geminiConfigOrThrow, hasConfiguredModel, loadProviderConfig, openRouterConfigOrThrow, ProviderConfigError, type ProviderConfig } from './providerConfig.js';
 import { RequestValidationError, supportedReferenceIntentsForModel, validateGenerateRequest } from './generationValidation.js';
 import { JobStore, type ImageJobCheckpoint, type VideoJobCheckpoint } from './jobs.js';
-import { assertContentTypeMatchesKey, contentTypeForKey, createGenerationObjectKey, createReferenceObjectKey, isImageContentType, isVideoContentType, validateObjectKey } from './mediaKeys.js';
+import {
+  assertContentTypeMatchesKey,
+  contentTypeForKey,
+  createGenerationObjectKey,
+  createReferenceObjectKey,
+  isAudioContentType,
+  isImageContentType,
+  isVideoContentType,
+  normalizeContentType,
+  UPLOADABLE_AUDIO_CONTENT_TYPES,
+  UPLOADABLE_IMAGE_CONTENT_TYPES,
+  validateObjectKey
+} from './mediaKeys.js';
 import {
   DEFAULT_MEDIA_RETRY_POLICY,
   DEFAULT_POST_GEN_RETRY_POLICY,
@@ -39,6 +52,8 @@ const THUMBNAIL_MAX_EDGE_PX = 320;
 const THUMBNAIL_SOURCE_MAX_BYTES = 40 * 1024 * 1024;
 const THUMBNAIL_WEBP_QUALITY = 78;
 const REFERENCE_MAX_BYTES = 30 * 1024 * 1024;
+const REFERENCE_AUDIO_TOTAL_MAX_BYTES = 128 * 1024 * 1024;
+const SOURCE_VIDEO_PREPROCESS_MAX_BYTES = 500 * 1024 * 1024;
 type GenerationModality = 'image' | 'video';
 
 export interface AppDependencies {
@@ -46,6 +61,7 @@ export interface AppDependencies {
   config?: ProviderConfig;
   imageAdapter?: ImageGenerationAdapter;
   videoAdapter?: VideoGenerationAdapter;
+  videoPreprocessor?: VideoPreprocessor;
   storageAdapter?: ObjectStorageAdapter;
   jobStore?: JobStore;
   logger?: Pick<Console, 'info' | 'warn' | 'error'>;
@@ -88,6 +104,7 @@ export function createApp(deps: AppDependencies = {}) {
   app.use(express.json({ limit: '1mb' }));
   const jobs = deps.jobStore ?? new JobStore();
   const logger = deps.logger ?? console;
+  const videoPreprocessor = deps.videoPreprocessor ?? defaultVideoPreprocessor;
   const postGenRetryPolicy = deps.retryPolicy ?? DEFAULT_POST_GEN_RETRY_POLICY;
   const mediaRetryPolicy = deps.mediaRetryPolicy ?? DEFAULT_MEDIA_RETRY_POLICY;
   const activeJobs = new Map<string, { controller: AbortController; taskId?: string; cancelProvider?: (taskId: string) => Promise<void> }>();
@@ -153,15 +170,57 @@ export function createApp(deps: AppDependencies = {}) {
 
   app.post('/api/auth/logout', (_req, res) => { res.json({ ok: true }); });
 
-  app.post('/api/references/upload', express.raw({ type: ['image/jpeg', 'image/png', 'image/webp'], limit: REFERENCE_MAX_BYTES }), async (req, res) => {
+  app.post('/api/references/upload', express.raw({
+    type: [...UPLOADABLE_IMAGE_CONTENT_TYPES, ...UPLOADABLE_AUDIO_CONTENT_TYPES],
+    limit: REFERENCE_MAX_BYTES
+  }), async (req, res) => {
     try {
       const modelId = req.query.modelId;
       const model = typeof modelId === 'string' ? catalog().models.find((item) => item.id === modelId) : undefined;
-      if (!model || model.provider !== 'byteplus' || model.family !== 'seedream' || model.modality !== 'image' || !model.id.includes('seedream-5-') || !hasConfiguredModel(config(), model)) {
+      const rawContentType = req.headers['content-type'] ?? '';
+      const contentType = normalizeContentType(rawContentType);
+      const isSeedreamImageModel = Boolean(
+        model
+        && model.provider === 'byteplus'
+        && model.family === 'seedream'
+        && model.modality === 'image'
+        && model.id.includes('seedream-5-')
+      );
+      const modelSupportsAudio = Boolean(model && supportedReferenceIntentsForModel(model).includes('audio_reference'));
+      const isAudioRequest = contentType.startsWith('audio/') || (modelSupportsAudio && !contentType.startsWith('image/'));
+
+      if (isAudioRequest) {
+        if (!model || !hasConfiguredModel(config(), model) || !modelSupportsAudio) {
+          throw new RequestValidationError('Unsupported model', 'Local audio uploads are supported only by configured models that accept audio references.');
+        }
+        if (!isAudioContentType(contentType) || !Buffer.isBuffer(req.body) || req.body.length === 0) {
+          throw new RequestValidationError('Invalid reference audio', 'Select a WAV or MP3 audio file.');
+        }
+        const body = req.body as Buffer;
+        let durationSeconds: number;
+        try {
+          const validatedAudio = await videoPreprocessor.validateUploadedAudio(body, contentType as 'audio/wav' | 'audio/mpeg');
+          durationSeconds = validatedAudio.durationSeconds;
+        } catch (error) {
+          if (error instanceof InvalidMediaError) {
+            throw new RequestValidationError('Invalid reference audio', error.message);
+          }
+          throw error;
+        }
+        const cfg = config();
+        const key = createReferenceObjectKey(cfg.storage.byteplusTos.keyPrefix, contentType);
+        const media = await withRetry(
+          () => storage().putObject({ key, body, contentType }),
+          { policy: mediaRetryPolicy, isRetryable: (error) => isRetryablePostGenError(error) }
+        );
+        res.status(201).json({ ok: true, media: { ...media, kind: 'audio', role: 'primary', durationSeconds } });
+        return;
+      }
+
+      if (!isSeedreamImageModel || !hasConfiguredModel(config(), model!)) {
         throw new RequestValidationError('Unsupported model', 'Local image uploads are supported only by configured BytePlus Seedream 5 models.');
       }
-      const contentType = req.headers['content-type']?.split(';', 1)[0]?.toLowerCase();
-      if (!contentType || !['image/jpeg', 'image/png', 'image/webp'].includes(contentType) || !Buffer.isBuffer(req.body) || req.body.length === 0) {
+      if (!contentType || !UPLOADABLE_IMAGE_CONTENT_TYPES.includes(contentType as typeof UPLOADABLE_IMAGE_CONTENT_TYPES[number]) || !Buffer.isBuffer(req.body) || req.body.length === 0) {
         throw new RequestValidationError('Invalid reference image', 'Select a JPEG, PNG, or WebP image.');
       }
       const body = req.body as Buffer;
@@ -209,6 +268,7 @@ export function createApp(deps: AppDependencies = {}) {
           endpointId,
           storage: storage(),
           videoAdapter: adapter,
+          videoPreprocessor,
           keyPrefix: cfg.storage.byteplusTos.keyPrefix,
           logger,
           retryPolicy: postGenRetryPolicy,
@@ -588,7 +648,7 @@ export function createApp(deps: AppDependencies = {}) {
       const keyContentType = contentTypeForKey(body.key, cfg.storage.byteplusTos.keyPrefix);
       if (body.contentType) assertContentTypeMatchesKey(body.key, body.contentType, cfg.storage.byteplusTos.keyPrefix);
       if (assetRole === 'thumbnail' && !isImageContentType(keyContentType)) throw new RequestValidationError('Invalid presign asset role', 'thumbnail assets must use an image content type.');
-      if (assetRole === 'primary' && body.purpose === 'download' && !isImageContentType(keyContentType) && !isVideoContentType(keyContentType)) throw new RequestValidationError('Invalid media request', 'primary downloads must be image or video media.');
+      if (assetRole === 'primary' && body.purpose === 'download' && !isImageContentType(keyContentType) && !isVideoContentType(keyContentType) && !isAudioContentType(keyContentType)) throw new RequestValidationError('Invalid media request', 'primary downloads must be image, video, or audio media.');
       const result = await withRetry(
         () => storage().presignGet({ key: body.key!, purpose: body.purpose!, filename: body.filename, contentType: body.contentType, ttlSeconds: body.ttlSeconds, assetRole }),
         { policy: mediaRetryPolicy, isRetryable: (error) => isRetryablePostGenError(error) }
@@ -634,7 +694,7 @@ export function createApp(deps: AppDependencies = {}) {
 
   app.use('/api', (error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (error instanceof Error && 'status' in error && error.status === 413) {
-      return res.status(413).json(apiError('Reference image too large', 'Choose an image up to 30 MB.', 'validation_error'));
+      return res.status(413).json(apiError('Reference file too large', 'Choose a reference file up to 30 MB.', 'validation_error'));
     }
     next(error);
   });
@@ -978,6 +1038,7 @@ async function runVideoJob(input: {
   endpointId: string;
   storage: ObjectStorageAdapter;
   videoAdapter: VideoGenerationAdapter;
+  videoPreprocessor: VideoPreprocessor;
   keyPrefix: string;
   logger: Pick<Console, 'info' | 'warn' | 'error'>;
   retryPolicy: RetryPolicy;
@@ -988,27 +1049,10 @@ async function runVideoJob(input: {
   const { jobs, jobId, validated } = input;
   if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
   input.logger.info(`[job:${jobId}] video-provider-start model=${validated.model.id}`);
-  jobs.patch(jobId, { status: 'running', progress: { label: 'Creating task' } });
-  const references: VideoReferenceInput[] = [];
-  for (const reference of validated.references) {
-    const asset = referenceAssetForProvider(reference);
-    input.logger.info(`[job:${jobId}] presign-video-reference key=${asset.key} intent=${reference.intent ?? 'image_reference'}`);
-    const signed = await withRetry(
-      () => input.storage.presignGet({ key: asset.key, purpose: 'preview', contentType: asset.contentType, assetRole: asset.role === 'thumbnail' ? 'thumbnail' : 'primary' }),
-      { policy: input.mediaRetryPolicy, signal: input.signal, isRetryable: (error) => isRetryablePostGenError(error, input.signal) }
-    );
-    references.push({
-      generationId: reference.id,
-      intent: reference.intent ?? 'image_reference',
-      url: signed.url,
-      contentType: asset.contentType,
-      kind: asset.kind ?? (asset.contentType.startsWith('video/') ? 'video' : 'image'),
-      providerTask: reference.providerTask
-    });
-  }
-
+  const tempReferenceKeys: string[] = [];
   const generationId = `gen_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   let checkpoint: VideoJobCheckpoint;
+
   const onProviderTaskCreated = (taskId: string) => {
     input.onTaskCreated?.(taskId);
     if (jobs.get(jobId)?.cancelled) return;
@@ -1027,64 +1071,85 @@ async function runVideoJob(input: {
     });
   };
 
-  if (input.videoAdapter.generateTask) {
-    const completedTask = await input.videoAdapter.generateTask({
-      model: validated.model,
-      endpointId: input.endpointId,
-      prompt: validated.request.prompt,
-      params: validated.providerParams,
-      references,
-      signal: input.signal,
-      onTaskCreated: onProviderTaskCreated
+  try {
+    const references = await prepareVideoJobReferences({
+      jobs,
+      jobId,
+      validated,
+      storage: input.storage,
+      videoPreprocessor: input.videoPreprocessor,
+      keyPrefix: input.keyPrefix,
+      logger: input.logger,
+      mediaRetryPolicy: input.mediaRetryPolicy,
+      tempReferenceKeys,
+      signal: input.signal
     });
     if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
-    checkpoint = {
-      modality: 'video',
-      modelId: validated.model.id,
-      generationId,
-      keyPrefix: input.keyPrefix,
-      videoKey: createGenerationObjectKey(input.keyPrefix, jobId, generationId, 'video/mp4'),
-      completedTask,
-      videoBytes: completedTask.videoSource.kind === 'inline' ? completedTask.videoSource.bytes : undefined,
-      videoContentType: completedTask.videoSource.kind === 'inline' ? completedTask.videoSource.contentType : undefined,
-      durationSeconds: completedTask.durationSeconds,
-      usage: completedTask.usage
-    };
-  } else {
-    const video = await input.videoAdapter.generate({
-      model: validated.model,
-      endpointId: input.endpointId,
-      prompt: validated.request.prompt,
-      params: validated.providerParams,
-      references,
-      signal: input.signal,
-      onTaskCreated: onProviderTaskCreated
-    });
-    if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
-    const completedTask: CompletedVideoTask = {
-      providerTask: video.providerTask,
-      videoSource: { kind: 'inline', bytes: video.video.bytes, contentType: video.video.contentType },
-      thumbnailSource: { kind: 'extract_from_video' },
-      durationSeconds: video.video.durationSeconds,
-      usage: video.usage
-    };
-    checkpoint = {
-      modality: 'video',
-      modelId: validated.model.id,
-      generationId,
-      keyPrefix: input.keyPrefix,
-      videoKey: createGenerationObjectKey(input.keyPrefix, jobId, generationId, video.video.contentType),
-      thumbnailKey: createGenerationObjectKey(input.keyPrefix, jobId, `${generationId}_thumb`, video.thumbnail.contentType),
-      completedTask,
-      videoBytes: video.video.bytes,
-      videoContentType: video.video.contentType,
-      durationSeconds: video.video.durationSeconds,
-      thumbnailBytes: video.thumbnail.bytes,
-      thumbnailContentType: video.thumbnail.contentType,
-      thumbnailWidth: video.thumbnail.width,
-      thumbnailHeight: video.thumbnail.height,
-      usage: video.usage
-    };
+    if (jobs.get(jobId)?.progress?.label !== 'Creating task') {
+      jobs.patch(jobId, { status: 'running', progress: { label: 'Creating task' } });
+    }
+
+    if (input.videoAdapter.generateTask) {
+      const completedTask = await input.videoAdapter.generateTask({
+        model: validated.model,
+        endpointId: input.endpointId,
+        prompt: validated.request.prompt,
+        params: validated.providerParams,
+        references,
+        signal: input.signal,
+        onTaskCreated: onProviderTaskCreated
+      });
+      if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
+      checkpoint = {
+        modality: 'video',
+        modelId: validated.model.id,
+        generationId,
+        keyPrefix: input.keyPrefix,
+        videoKey: createGenerationObjectKey(input.keyPrefix, jobId, generationId, 'video/mp4'),
+        completedTask,
+        videoBytes: completedTask.videoSource.kind === 'inline' ? completedTask.videoSource.bytes : undefined,
+        videoContentType: completedTask.videoSource.kind === 'inline' ? completedTask.videoSource.contentType : undefined,
+        durationSeconds: completedTask.durationSeconds,
+        usage: completedTask.usage
+      };
+    } else {
+      const video = await input.videoAdapter.generate({
+        model: validated.model,
+        endpointId: input.endpointId,
+        prompt: validated.request.prompt,
+        params: validated.providerParams,
+        references,
+        signal: input.signal,
+        onTaskCreated: onProviderTaskCreated
+      });
+      if (jobs.get(jobId)?.cancelled || input.signal?.aborted) return;
+      const completedTask: CompletedVideoTask = {
+        providerTask: video.providerTask,
+        videoSource: { kind: 'inline', bytes: video.video.bytes, contentType: video.video.contentType },
+        thumbnailSource: { kind: 'extract_from_video' },
+        durationSeconds: video.video.durationSeconds,
+        usage: video.usage
+      };
+      checkpoint = {
+        modality: 'video',
+        modelId: validated.model.id,
+        generationId,
+        keyPrefix: input.keyPrefix,
+        videoKey: createGenerationObjectKey(input.keyPrefix, jobId, generationId, video.video.contentType),
+        thumbnailKey: createGenerationObjectKey(input.keyPrefix, jobId, `${generationId}_thumb`, video.thumbnail.contentType),
+        completedTask,
+        videoBytes: video.video.bytes,
+        videoContentType: video.video.contentType,
+        durationSeconds: video.video.durationSeconds,
+        thumbnailBytes: video.thumbnail.bytes,
+        thumbnailContentType: video.thumbnail.contentType,
+        thumbnailWidth: video.thumbnail.width,
+        thumbnailHeight: video.thumbnail.height,
+        usage: video.usage
+      };
+    }
+  } finally {
+    await cleanupUploadedMedia(input.storage, input.logger, jobId, tempReferenceKeys);
   }
 
   input.logger.info(`[job:${jobId}] video-provider-complete task=${checkpoint.completedTask.providerTask.taskId}`);
@@ -1105,6 +1170,219 @@ async function runVideoJob(input: {
     retryPolicy: input.retryPolicy,
     signal: input.signal
   });
+}
+
+async function prepareVideoJobReferences(input: {
+  jobs: JobStore;
+  jobId: string;
+  validated: ReturnType<typeof validateGenerateRequest>;
+  storage: ObjectStorageAdapter;
+  videoPreprocessor: VideoPreprocessor;
+  keyPrefix: string;
+  logger: Pick<Console, 'info' | 'warn' | 'error'>;
+  mediaRetryPolicy: RetryPolicy;
+  tempReferenceKeys: string[];
+  signal?: AbortSignal;
+}): Promise<VideoReferenceInput[]> {
+  const { jobs, jobId, validated, storage, videoPreprocessor, keyPrefix, logger, mediaRetryPolicy, tempReferenceKeys, signal } = input;
+  const isExtend = validated.providerParams.task === 'extend';
+  const extOpts = isExtend ? (validated.extension ?? { sourceMode: 'tail_5s', includeSourceAudio: false }) : undefined;
+  const extensionSpec = validated.model.capabilities.extensionInput;
+
+  const sourceVideoRefs = validated.references.filter((ref) => ref.intent === 'source_video');
+  const imageOrFrameRefs = validated.references.filter((ref) => ref.intent !== 'source_video' && ref.intent !== 'audio_reference');
+  const explicitAudioRefs = validated.references.filter((ref) => ref.intent === 'audio_reference');
+
+  const needsSourcePreprocessing = Boolean(
+    isExtend && extOpts && sourceVideoRefs.length > 0 && (extOpts.sourceMode === 'tail_5s' || extOpts.includeSourceAudio || Boolean(extensionSpec))
+  );
+  const needsVideoAudioExtraction = explicitAudioRefs.some((ref) => isVideoContentType(ref.media.contentType));
+
+  if (needsSourcePreprocessing || needsVideoAudioExtraction) {
+    jobs.patch(jobId, { status: 'running', progress: { label: 'Preparing references' } });
+  } else {
+    jobs.patch(jobId, { status: 'running', progress: { label: 'Creating task' } });
+  }
+
+  const presign = (key: string, contentType: string, assetRole: 'primary' | 'thumbnail' = 'primary') =>
+    withRetry(
+      () => storage.presignGet({ key, purpose: 'preview', contentType, assetRole }),
+      { policy: mediaRetryPolicy, signal, isRetryable: (error) => isRetryablePostGenError(error, signal) }
+    );
+
+  const uploadTemp = async (label: string, body: Buffer, contentType: string): Promise<string> => {
+    const tempKey = createGenerationObjectKey(keyPrefix, jobId, label, contentType);
+    tempReferenceKeys.push(tempKey);
+    logger.info(`[job:${jobId}] storage-put-temp-reference key=${tempKey} bytes=${body.length}`);
+    await withRetry(
+      () => storage.putObject({ key: tempKey, body, contentType, signal }),
+      { policy: mediaRetryPolicy, signal, isRetryable: (error) => isRetryablePostGenError(error, signal) }
+    );
+    return tempKey;
+  };
+
+  const downloadVideoBytes = async (key: string, contentType: string): Promise<Buffer> => {
+    logger.info(`[job:${jobId}] storage-get-reference key=${key}`);
+    const obj = await withRetry(
+      () => storage.getObject({ key, contentType, maxBytes: SOURCE_VIDEO_PREPROCESS_MAX_BYTES, signal }),
+      { policy: mediaRetryPolicy, signal, isRetryable: (error) => isRetryablePostGenError(error, signal) }
+    );
+    return obj.body;
+  };
+
+  let totalAudioBytes = 0;
+  const remainingAudioBytes = () => Math.max(0, REFERENCE_AUDIO_TOTAL_MAX_BYTES - totalAudioBytes);
+  const addAudioBytes = (bytes: number) => {
+    totalAudioBytes += bytes;
+    if (totalAudioBytes > REFERENCE_AUDIO_TOTAL_MAX_BYTES) {
+      throw new VideoProviderError('Total audio reference size exceeds the 128 MiB limit.');
+    }
+  };
+
+  // Pre-flight already-uploaded audio references so oversized audio budgets reject
+  // before downloading/transcoding videos or uploading temporary TOS objects.
+  for (const reference of explicitAudioRefs) {
+    if (!isAudioContentType(reference.media.contentType)) continue;
+    let audioSize = reference.media.size;
+    if (storage.headObject) {
+      const head = await withRetry(
+        () => storage.headObject!({ key: reference.media.key, signal }),
+        { policy: mediaRetryPolicy, signal, isRetryable: (error) => isRetryablePostGenError(error, signal) }
+      );
+      audioSize = head.size;
+    }
+    addAudioBytes(audioSize);
+  }
+  const requiresSourceAudioExtraction = Boolean(needsSourcePreprocessing && extOpts?.includeSourceAudio && explicitAudioRefs.length > 0);
+  if ((needsVideoAudioExtraction || requiresSourceAudioExtraction) && remainingAudioBytes() <= WAV_HEADER_BYTES) {
+    throw new VideoProviderError('Total audio reference size exceeds the 128 MiB limit.');
+  }
+
+  const references: VideoReferenceInput[] = [];
+  let sourceAudioRef: VideoReferenceInput | null = null;
+
+  // 1. Source video(s): preprocess when extending (5s tail trim / 720p 24fps zero-rotation normalization + optional source audio extraction).
+  for (const reference of sourceVideoRefs) {
+    if (needsSourcePreprocessing && extOpts) {
+      const sourceAudioMode = !extOpts.includeSourceAudio
+        ? 'none'
+        : explicitAudioRefs.length > 0
+          ? 'required'
+          : 'optional';
+      const sourceBytes = await downloadVideoBytes(reference.media.key, reference.media.contentType);
+      const prepared = await videoPreprocessor.prepareExtensionSourceVideo({
+        bytes: sourceBytes,
+        sourceMode: extOpts.sourceMode,
+        targetRatio: validated.request.ratio,
+        spec: extensionSpec,
+        modelName: validated.model.displayName,
+        sourceAudio: sourceAudioMode,
+        maxAudioBytes: sourceAudioMode !== 'none' ? remainingAudioBytes() : undefined,
+        signal
+      });
+      if (prepared.sourceAudio) {
+        addAudioBytes(prepared.sourceAudio.bytes.length);
+      }
+      let videoKeyToPresign = reference.media.key;
+      if (prepared.normalized && prepared.bytes) {
+        const label = extOpts.sourceMode === 'tail_5s' ? 'ext_tail' : 'ext_norm';
+        videoKeyToPresign = await uploadTemp(label, prepared.bytes, 'video/mp4');
+      }
+      logger.info(`[job:${jobId}] presign-video-reference key=${videoKeyToPresign} intent=source_video normalized=${prepared.normalized}`);
+      const signedVideo = await presign(videoKeyToPresign, 'video/mp4', 'primary');
+      references.push({
+        generationId: reference.id,
+        intent: 'source_video',
+        url: signedVideo.url,
+        contentType: 'video/mp4',
+        kind: 'video',
+        providerTask: reference.providerTask
+      });
+
+      if (prepared.sourceAudio) {
+        const audioKey = await uploadTemp('ext_audio', prepared.sourceAudio.bytes, 'audio/wav');
+        logger.info(`[job:${jobId}] presign-video-reference key=${audioKey} intent=audio_reference source=source_video`);
+        const signedAudio = await presign(audioKey, 'audio/wav', 'primary');
+        sourceAudioRef = {
+          generationId: `${reference.id}:audio`,
+          intent: 'audio_reference',
+          url: signedAudio.url,
+          contentType: 'audio/wav',
+          kind: 'audio'
+        };
+      } else if (extOpts.includeSourceAudio) {
+        logger.info(`[job:${jobId}] source-audio-skipped key=${reference.media.key} reason=no_audio_stream`);
+      }
+    } else {
+      logger.info(`[job:${jobId}] presign-video-reference key=${reference.media.key} intent=source_video`);
+      const signed = await presign(reference.media.key, reference.media.contentType, 'primary');
+      references.push({
+        generationId: reference.id,
+        intent: 'source_video',
+        url: signed.url,
+        contentType: reference.media.contentType,
+        kind: 'video',
+        providerTask: reference.providerTask
+      });
+    }
+  }
+
+  // 2. Image / frame references in selection order (@Image1..@ImageN).
+  for (const reference of imageOrFrameRefs) {
+    const asset = referenceAssetForProvider(reference);
+    logger.info(`[job:${jobId}] presign-video-reference key=${asset.key} intent=${reference.intent ?? 'image_reference'}`);
+    const signed = await presign(asset.key, asset.contentType, asset.role === 'thumbnail' ? 'thumbnail' : 'primary');
+    references.push({
+      generationId: reference.id,
+      intent: reference.intent ?? 'image_reference',
+      url: signed.url,
+      contentType: asset.contentType,
+      kind: asset.kind ?? (asset.contentType.startsWith('video/') ? 'video' : 'image'),
+      providerTask: reference.providerTask
+    });
+  }
+
+  // 3. Audio references: auto-extracted source audio first (@Audio1), followed by explicit audio references (@Audio2..@AudioN).
+  if (sourceAudioRef) {
+    references.push(sourceAudioRef);
+  }
+  for (let index = 0; index < explicitAudioRefs.length; index += 1) {
+    const reference = explicitAudioRefs[index];
+    if (isAudioContentType(reference.media.contentType)) {
+      logger.info(`[job:${jobId}] presign-video-reference key=${reference.media.key} intent=audio_reference`);
+      const signed = await presign(reference.media.key, reference.media.contentType, 'primary');
+      references.push({
+        generationId: reference.id,
+        intent: 'audio_reference',
+        url: signed.url,
+        contentType: reference.media.contentType,
+        kind: 'audio'
+      });
+    } else {
+      if (remainingAudioBytes() <= WAV_HEADER_BYTES) {
+        throw new VideoProviderError('Total audio reference size exceeds the 128 MiB limit.');
+      }
+      const videoBytes = await downloadVideoBytes(reference.media.key, reference.media.contentType);
+      const extracted = await videoPreprocessor.extractVideoAudioWav({
+        bytes: videoBytes,
+        maxAudioBytes: remainingAudioBytes(),
+        signal
+      });
+      addAudioBytes(extracted.bytes.length);
+      const audioKey = await uploadTemp(`ref_audio_${index}`, extracted.bytes, 'audio/wav');
+      logger.info(`[job:${jobId}] presign-video-reference key=${audioKey} intent=audio_reference source=video_generation`);
+      const signed = await presign(audioKey, 'audio/wav', 'primary');
+      references.push({
+        generationId: reference.id,
+        intent: 'audio_reference',
+        url: signed.url,
+        contentType: 'audio/wav',
+        kind: 'audio'
+      });
+    }
+  }
+
+  return references;
 }
 
 async function finalizeVideoJob(input: {
@@ -1365,7 +1643,6 @@ async function cleanupUploadedMedia(storage: ObjectStorageAdapter, logger: Pick<
 }
 
 function referenceAssetForProvider(reference: ReturnType<typeof validateGenerateRequest>['references'][number]) {
-  if (reference.intent === 'source_video') return reference.media;
   if (reference.media.contentType.startsWith('image/')) return reference.media;
   if (reference.thumbnail?.contentType.startsWith('image/')) return { ...reference.thumbnail, role: 'thumbnail' as const };
   return reference.media;

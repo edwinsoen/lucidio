@@ -36,7 +36,7 @@ notes:
   - Older API-reference-only Seedream 3.0 and Seededit variants are intentionally excluded from this first catalog.
   - Gemini models carry provider gemini and use the catalog id directly as the API model name (no endpoint mapping). Nano Banana image and Omni Flash video use the Interactions API; Veo uses predictLongRunning + operation polling. Imagen (deprecated) and legacy gemini-2.5-flash-image are intentionally excluded.
   - Gemini video (Veo, Omni Flash) and OpenRouter video models return only an MP4; Lucidio extracts the first frame as the thumbnail server-side. Omni Flash is a public-preview model and its retrieval mechanics may change.
-  - OpenRouter video models carry provider openrouter, target the standardized /api/v1/videos endpoint, and use the catalog id directly as the API model slug (no endpoint mapping). Meta Muse Video 2 always renders synchronized audio (generate_audio is omitted from parameters because OpenRouter rejects generate_audio=false on always-audio models) and accepts reference images/videos via input_references (supported_frame_images is empty). Alibaba Wan 3.0 supports either frame_images (first_frame/last_frame) or input_references (mutually exclusive), plus optional generate_audio and seed.
+  - OpenRouter video models carry provider openrouter, target the standardized /api/v1/videos endpoint, and use the catalog id directly as the API model slug (no endpoint mapping). Meta Muse Video 2 always renders synchronized audio (generate_audio is omitted from parameters because OpenRouter rejects generate_audio=false on always-audio models), accepts reference images, videos, and audio via input_references (supported_frame_images is empty), and supports task=extend with server-side 5s tail trimming / 720p 24fps normalization and optional source audio extraction. Alibaba Wan 3.0 supports either frame_images (first_frame/last_frame) or input_references (mutually exclusive), plus optional generate_audio and seed.
   - Dreamina Seedance 2.5 request parameter names/enums are carried over from the Seedance 2.0 schema (same task-based /api/v3/contents/generations/tasks endpoint) pending confirmation against BytePlus's API reference; capabilities (resolution, duration, aspect ratios, audio) are sourced from BytePlus's public console/marketing pages as of 2026-08-12.
   - Seedream 5.5, 5.0 Pro, and 5.0 Flash image-generation capabilities and sizes follow BytePlus's Dola Seedream tutorials reviewed on 2026-11-14. Layer decomposition is a separate API flow and is excluded from these single-output catalog entries. Seedream 5.5 and 5.0 Pro/Flash do not support sequential_image_generation; Seedream 5.5 additionally supports native RGBA background control (auto, transparent, opaque) requiring png output when transparent.
 models:
@@ -591,14 +591,29 @@ models:
         - multimodal-reference-to-video
         - video-modification
         - video-extension
+        - audio-reference
       resolutions: [720p]
       frameRates: [24]
       durationSeconds: { minimum: 4, maximum: 30 }
       aspectRatios: [16:9, 9:16, 1:1, 4:3, 3:4, 21:9]
       maxReferenceImages: 20
       maxReferenceVideos: 5
+      maxReferenceAudios: 5
       videoFormat: mp4
       audio: true
+      extensionInput:
+        defaultTailSeconds: 5
+        minSeconds: 4
+        maxSeconds: 30
+        fps: 24
+        zeroRotation: true
+        exactResolutionByRatio:
+          '16:9': 1280x720
+          '9:16': 720x1280
+          '4:3': 960x720
+          '3:4': 720x960
+          '1:1': 720x720
+          '21:9': 1680x720
     parameters:
       - { name: prompt, type: string, required: true }
       - { name: resolution, type: string, required: false, enum: [720p], default: 720p }

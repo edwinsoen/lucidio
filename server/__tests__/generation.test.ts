@@ -15,6 +15,7 @@ import { BytePlusImageAdapter } from '../provider/byteplusImageAdapter.js';
 import { BytePlusVideoAdapter } from '../provider/byteplusVideoAdapter.js';
 import type { ImageGenerationAdapter } from '../provider/imageAdapter.js';
 import { VideoProviderError, type VideoGenerationAdapter } from '../provider/videoAdapter.js';
+import { InvalidMediaError, type VideoPreprocessor } from '../provider/videoPreprocessing.js';
 import { BytePlusTosStorageAdapter } from '../storage/byteplusTosStorage.js';
 import type { GetObjectInput, ObjectStorageAdapter, PresignGetInput, PutObjectInput } from '../storage/storageAdapter.js';
 import { HttpStatusError, type RetryPolicy } from '../retry.js';
@@ -778,7 +779,7 @@ describe('generation routes', () => {
     assert.ok(muse);
     assert.equal(muse.provider, 'openrouter');
     assert.equal(muse.endpoint, '/api/v1/videos');
-    assert.deepEqual(muse.capabilities.referenceIntents, ['image_reference', 'source_video']);
+    assert.deepEqual(muse.capabilities.referenceIntents, ['image_reference', 'source_video', 'audio_reference']);
 
     const wan = body.models.find((model) => model.id === 'alibaba/wan-3.0');
     assert.ok(wan);
@@ -808,6 +809,17 @@ describe('generation routes', () => {
         key: `generations/job_1/0123456789abcdef01234567-vid-${idx}.mp4`,
         contentType: 'video/mp4',
         size: 500,
+        createdAt: new Date().toISOString()
+      }
+    });
+    const uploadedAudioRef = (idx: number, ext: 'wav' | 'mp3' = 'wav') => ({
+      id: `aud-${idx}`,
+      intent: 'audio_reference',
+      media: {
+        provider: 'byteplus-tos',
+        key: `generations/reference/0123456789abcdef01234567-aud-${idx}.${ext}`,
+        contentType: ext === 'wav' ? 'audio/wav' : 'audio/mpeg',
+        size: 2048,
         createdAt: new Date().toISOString()
       }
     });
@@ -856,6 +868,91 @@ describe('generation routes', () => {
       references: [vidRef(1), imgRef(1)]
     }), catalog);
     assert.equal(museEdit.references.length, 2);
+
+    // Muse Video 2 extend mode: tail_5s + includeSourceAudio, audio references (uploaded WAV/MP3 + video-to-audio), caps & @Video1 guard
+    const museExtend = validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      length: 10,
+      prompt: 'The previous video is the input video. Continue seamlessly using @Image1 and @Audio1.',
+      params: { task: 'extend' },
+      extension: { sourceMode: 'tail_5s', includeSourceAudio: true },
+      references: [
+        vidRef(1),
+        imgRef(1),
+        uploadedAudioRef(1, 'wav'),
+        { ...vidRef(2), intent: 'audio_reference' }
+      ]
+    }), catalog);
+    assert.deepEqual(museExtend.extension, { sourceMode: 'tail_5s', includeSourceAudio: true });
+    assert.equal(museExtend.references.length, 4);
+
+    // Rejects extension options when task is not extend
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      params: { task: 'generate' },
+      extension: { sourceMode: 'tail_5s', includeSourceAudio: true }
+    }), catalog), /Unsupported extension options/);
+
+    // Rejects includeSourceAudio with full_video
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      params: { task: 'extend' },
+      extension: { sourceMode: 'full_video', includeSourceAudio: true },
+      references: [vidRef(1)]
+    }), catalog), (err: unknown) => err instanceof Error && err.message === 'Invalid extension options' && /tail_5s/.test((err as { details?: string }).details ?? ''));
+
+    // Rejects image media as audio_reference
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      references: [{ ...imgRef(1), intent: 'audio_reference' }]
+    }), catalog), /Invalid reference media/);
+
+    // Rejects @Video1 tag in Muse Video 2 extend prompt, while allowing email addresses like foo@video1.com
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      prompt: 'Continue @Video1 smoothly.',
+      params: { task: 'extend' },
+      references: [vidRef(1)]
+    }), catalog), (err: unknown) => err instanceof Error && err.message === 'Invalid extend prompt tag' && /the previous video/.test((err as { details?: string }).details ?? ''));
+
+    assert.doesNotThrow(() => validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      prompt: 'Show a business card reading contact@video1.com on the desk.',
+      params: { task: 'extend' },
+      references: [vidRef(1)]
+    }), catalog));
+
+    // Rejects zero-byte reference media size
+    const zeroSizeAudio = uploadedAudioRef(1, 'wav');
+    zeroSizeAudio.media.size = 0;
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      references: [zeroSizeAudio]
+    }), catalog), /Invalid reference media/);
+
+    // Enforces maxReferenceAudios=5 including source audio slot
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'meta/muse-video-2',
+      ratio: '16:9',
+      res: '720p',
+      params: { task: 'extend' },
+      extension: { sourceMode: 'tail_5s', includeSourceAudio: true },
+      references: [vidRef(1), ...Array.from({ length: 5 }, (_, idx) => uploadedAudioRef(idx, 'mp3'))]
+    }), catalog), (err: unknown) => err instanceof Error && err.message === 'Too many audio references' && /at most 5 audio reference/.test((err as { details?: string }).details ?? ''));
 
     // Muse Video 2 caps image_reference at 20 and source_video at 5
     assert.throws(() => validateGenerateRequest(videoPayload({
@@ -1873,5 +1970,350 @@ describe('generation routes', () => {
     assert.equal(status?.result?.media?.providerTask?.taskId, 'task-client-resume');
     assert.equal(resumeCalls, 1);
     await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
+  });
+
+  it('uploads validated WAV/MP3 audio references for Muse Video 2 and distinguishes invalid media (400), unsupported MIME (400), and preprocessor errors (500)', async () => {
+    const uploadedKeys: string[] = [];
+    const stubPreprocessor: VideoPreprocessor = {
+      async validateUploadedAudio(bytes, contentType) {
+        if (bytes.toString('utf8') === 'bad-audio') throw new InvalidMediaError('Audio bytes do not match declared format.');
+        if (bytes.toString('utf8') === 'boom-audio') throw new Error('ffmpeg binary ENOENT');
+        return { durationSeconds: contentType === 'audio/wav' ? 7.5 : 4.2 };
+      },
+      async prepareExtensionSourceVideo() {
+        throw new Error('not called');
+      },
+      async extractVideoAudioWav() {
+        throw new Error('not called');
+      }
+    };
+    const audioStorage: ObjectStorageAdapter = {
+      async putObject(input: PutObjectInput) {
+        uploadedKeys.push(input.key);
+        return { provider: 'byteplus-tos', key: input.key, contentType: input.contentType, size: input.body.length, createdAt: new Date().toISOString() };
+      },
+      async presignGet(input: PresignGetInput) {
+        return { url: `https://signed.example.test/${input.key}`, expiresAt: new Date(Date.now() + 60_000).toISOString(), contentType: input.contentType };
+      },
+      async getObject() {
+        throw new Error('not called');
+      }
+    };
+    const app = createApp({
+      catalog,
+      config: testConfig({ includeVideo: true, includeOpenRouter: true }),
+      imageAdapter,
+      storageAdapter: audioStorage,
+      videoPreprocessor: stubPreprocessor,
+      logger: testLogger,
+      production: false
+    });
+    const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
+    const address = tempServer.address();
+    assert(address && typeof address === 'object');
+    const root = `http://127.0.0.1:${address.port}`;
+
+    try {
+      const wavRes = await fetch(`${root}/api/references/upload?modelId=${encodeURIComponent('meta/muse-video-2')}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/x-wav' },
+        body: Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ')
+      });
+      assert.equal(wavRes.status, 201);
+      const wavJson = await wavRes.json() as { media: { key: string; contentType: string; kind: string; durationSeconds: number } };
+      assert.equal(isUploadedReferenceKey(wavJson.media.key, 'generations'), true);
+      assert.equal(wavJson.media.contentType, 'audio/wav');
+      assert.equal(wavJson.media.kind, 'audio');
+      assert.equal(wavJson.media.durationSeconds, 7.5);
+      assert.equal(uploadedKeys.includes(wavJson.media.key), true);
+
+      const badAudioRes = await fetch(`${root}/api/references/upload?modelId=${encodeURIComponent('meta/muse-video-2')}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/mpeg' },
+        body: Buffer.from('bad-audio')
+      });
+      assert.equal(badAudioRes.status, 400);
+
+      const serverErrorRes = await fetch(`${root}/api/references/upload?modelId=${encodeURIComponent('meta/muse-video-2')}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/mpeg' },
+        body: Buffer.from('boom-audio')
+      });
+      assert.equal(serverErrorRes.status, 500);
+
+      const oggRes = await fetch(`${root}/api/references/upload?modelId=${encodeURIComponent('meta/muse-video-2')}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/ogg' },
+        body: Buffer.from('OggS')
+      });
+      assert.equal(oggRes.status, 400);
+      const oggJson = await oggRes.json() as { error?: string; details?: string };
+      assert.equal(oggJson.error, 'Invalid reference audio');
+      assert.match(oggJson.details ?? '', /WAV or MP3/);
+
+      const unsupportedModelRes = await fetch(`${root}/api/references/upload?modelId=${encodeURIComponent('alibaba/wan-3.0')}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/wav' },
+        body: Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ')
+      });
+      assert.equal(unsupportedModelRes.status, 400);
+
+      const imageOnMuseRes = await fetch(`${root}/api/references/upload?modelId=${encodeURIComponent('meta/muse-video-2')}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'image/png' },
+        body: Buffer.from('not-a-real-png')
+      });
+      assert.equal(imageOnMuseRes.status, 400);
+      const imageOnMuseJson = await imageOnMuseRes.json() as { error?: string; details?: string };
+      assert.equal(imageOnMuseJson.error, 'Unsupported model');
+      assert.match(imageOnMuseJson.details ?? '', /Seedream 5/i);
+    } finally {
+      await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('preprocesses tail_5s + source audio (@Audio1) + explicit audio references for Muse Video 2 extend jobs and cleans up temp TOS objects', async () => {
+    const sourceKey = createGenerationObjectKey('generations', 'job_src', 'src_vid', 'video/mp4');
+    const otherVideoKey = createGenerationObjectKey('generations', 'job_src', 'voice_vid', 'video/mp4');
+    const imageKey = createGenerationObjectKey('generations', 'job_src', 'char_img', 'image/png');
+    const uploadedWavKey = createReferenceObjectKey('generations', 'audio/wav');
+
+    const storedObjects = new Map<string, { body: Buffer; contentType: string }>([
+      [sourceKey, { body: Buffer.from('source-full-mp4'), contentType: 'video/mp4' }],
+      [otherVideoKey, { body: Buffer.from('voice-video-mp4'), contentType: 'video/mp4' }]
+    ]);
+    const uploadedKeys: string[] = [];
+    const deletedKeys: string[] = [];
+    const seenAdapterRefs: Array<Array<{ generationId: string; intent: string; url: string; contentType: string }>> = [];
+    const seenPreprocessCalls: Array<{ sourceMode: string; targetRatio: string }> = [];
+    let failNextAdapter = false;
+    let sourceIsSilent = false;
+    let headObjectSizeOverride: number | null = null;
+
+    const extStorage: ObjectStorageAdapter = {
+      async putObject(input: PutObjectInput) {
+        uploadedKeys.push(input.key);
+        storedObjects.set(input.key, { body: input.body, contentType: input.contentType });
+        return { provider: 'byteplus-tos', key: input.key, contentType: input.contentType, size: input.body.length, createdAt: new Date().toISOString() };
+      },
+      async presignGet(input: PresignGetInput) {
+        return { url: `https://signed.example.test/${input.key}`, expiresAt: new Date(Date.now() + 60_000).toISOString(), contentType: input.contentType };
+      },
+      async getObject(input: GetObjectInput) {
+        const found = storedObjects.get(input.key);
+        if (!found) throw new Error(`missing key ${input.key}`);
+        return { body: found.body, contentType: found.contentType, size: found.body.length };
+      },
+      async headObject(_input) {
+        return { size: headObjectSizeOverride ?? 200, contentType: 'audio/wav' };
+      },
+      async deleteObject(key: string) {
+        deletedKeys.push(key);
+        storedObjects.delete(key);
+      }
+    };
+
+    const extPreprocessor: VideoPreprocessor = {
+      async validateUploadedAudio() {
+        return { durationSeconds: 5 };
+      },
+      async prepareExtensionSourceVideo(input) {
+        seenPreprocessCalls.push({ sourceMode: input.sourceMode, targetRatio: input.targetRatio });
+        if (input.sourceAudio === 'required' && sourceIsSilent) {
+          throw new VideoProviderError('Source video has no audio track, so @Audio1 could not be attached. Turn off "Source audio (@Audio1)" to use your other audio references.');
+        }
+        return {
+          normalized: true,
+          bytes: Buffer.from('tail-5s-normalized-mp4'),
+          contentType: 'video/mp4',
+          ...(input.sourceAudio && input.sourceAudio !== 'none' && !sourceIsSilent
+            ? { sourceAudio: { bytes: Buffer.from('RIFFsrcWAVE'), contentType: 'audio/wav' as const } }
+            : {})
+        };
+      },
+      async extractVideoAudioWav() {
+        return {
+          bytes: Buffer.from('RIFFotherWAVE'),
+          contentType: 'audio/wav'
+        };
+      }
+    };
+
+    const extVideoAdapter: VideoGenerationAdapter = {
+      async generate() { throw new Error('unused'); },
+      async generateTask(input) {
+        seenAdapterRefs.push(input.references.map((r) => ({ generationId: r.generationId, intent: r.intent, url: r.url, contentType: r.contentType })));
+        if (failNextAdapter) throw new VideoProviderError('Simulated provider failure');
+        return {
+          providerTask: { provider: 'openrouter', taskId: 'gen-vid-ext-ok', modelId: input.model.id },
+          videoSource: { kind: 'inline', bytes: Buffer.from('new-segment-mp4'), contentType: 'video/mp4' },
+          thumbnailSource: { kind: 'extract_from_video' },
+          durationSeconds: 10
+        };
+      },
+      async prepareThumbnail() {
+        return { bytes: Buffer.from('thumb-webp'), contentType: 'image/webp', width: 320, height: 180 };
+      }
+    };
+
+    const app = createApp({
+      catalog,
+      config: testConfig({ includeVideo: true, includeOpenRouter: true }),
+      imageAdapter,
+      videoAdapter: extVideoAdapter,
+      videoPreprocessor: extPreprocessor,
+      storageAdapter: extStorage,
+      logger: testLogger,
+      production: false,
+      retryPolicy: fastRetryPolicy,
+      mediaRetryPolicy: fastRetryPolicy
+    });
+    const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
+    const address = tempServer.address();
+    assert(address && typeof address === 'object');
+    const root = `http://127.0.0.1:${address.port}`;
+
+    const runAndWait = async (payload: Record<string, unknown>) => {
+      const res = await fetch(`${root}/api/generate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      assert.equal(res.status, 202);
+      const accepted = await res.json() as { jobId: string };
+      let status: { status: string; error?: string } | null = null;
+      for (let i = 0; i < 40; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        status = await (await fetch(`${root}/api/generate/${accepted.jobId}/status`)).json() as { status: string; error?: string };
+        if (status.status === 'complete' || status.status === 'failed') break;
+      }
+      return status;
+    };
+
+    try {
+      const extendPayload = videoPayload({
+        modelId: 'meta/muse-video-2',
+        ratio: '16:9',
+        res: '720p',
+        length: 10,
+        prompt: 'The previous video is the input video. Continue seamlessly with @Image1, @Audio1, @Audio2, and @Audio3.',
+        params: { task: 'extend' },
+        extension: { sourceMode: 'tail_5s', includeSourceAudio: true },
+        references: [
+          { id: 'img-1', intent: 'image_reference', media: { provider: 'byteplus-tos', key: imageKey, contentType: 'image/png', size: 100, createdAt: new Date().toISOString() } },
+          { id: 'vid-src', intent: 'source_video', media: { provider: 'byteplus-tos', key: sourceKey, contentType: 'video/mp4', size: 500, createdAt: new Date().toISOString() } },
+          { id: 'aud-upload', intent: 'audio_reference', media: { provider: 'byteplus-tos', key: uploadedWavKey, contentType: 'audio/wav', size: 200, createdAt: new Date().toISOString() } },
+          { id: 'vid-voice', intent: 'audio_reference', media: { provider: 'byteplus-tos', key: otherVideoKey, contentType: 'video/mp4', size: 400, createdAt: new Date().toISOString() } }
+        ]
+      });
+
+      const status = await runAndWait(extendPayload);
+      assert.equal(status?.status, 'complete', `unexpected status: ${JSON.stringify(status)}`);
+      assert.deepEqual(seenPreprocessCalls, [{ sourceMode: 'tail_5s', targetRatio: '16:9' }]);
+
+      // Verify deterministic reference ordering: source_video -> @Image1 -> @Audio1 (source) -> @Audio2 (uploaded WAV) -> @Audio3 (extracted video audio)
+      const refs = seenAdapterRefs[0] ?? [];
+      assert.equal(refs.length, 5);
+      assert.equal(refs[0].intent, 'source_video');
+      assert.match(refs[0].url, /-ext_tail\.mp4$/);
+      assert.equal(refs[1].intent, 'image_reference');
+      assert.equal(refs[1].url, `https://signed.example.test/${imageKey}`);
+      assert.equal(refs[2].intent, 'audio_reference');
+      assert.match(refs[2].url, /-ext_audio\.wav$/);
+      assert.equal(refs[3].intent, 'audio_reference');
+      assert.equal(refs[3].url, `https://signed.example.test/${uploadedWavKey}`);
+      assert.equal(refs[4].intent, 'audio_reference');
+      assert.match(refs[4].url, /-ref_audio_1\.wav$/);
+
+      // Verify all 3 temp TOS objects (ext_tail, ext_audio, ref_audio_1) were cleaned up, while permanent output remains
+      const tempUploads = uploadedKeys.filter((key) => /-(ext_tail|ext_audio|ref_audio_\d+)\.(mp4|wav)$/.test(key));
+      assert.equal(tempUploads.length, 3);
+      for (const key of tempUploads) {
+        assert.equal(deletedKeys.includes(key), true, `expected temp key ${key} to be deleted after job completion`);
+      }
+
+      // Verify temp objects are ALSO cleaned up when provider fails
+      failNextAdapter = true;
+      const beforeFailDeleted = deletedKeys.length;
+      const failStatus = await runAndWait(extendPayload);
+      assert.equal(failStatus?.status, 'failed');
+      assert.match(failStatus?.error ?? '', /Simulated provider failure/);
+      assert.equal(deletedKeys.length - beforeFailDeleted, 3, 'expected all 3 temp keys to be deleted on provider failure');
+      failNextAdapter = false;
+
+      // Silent source video + includeSourceAudio: true + explicit audio refs fails fast without uploading temp TOS objects
+      sourceIsSilent = true;
+      const uploadsBeforeSilentConflict = uploadedKeys.length;
+      const silentConflictStatus = await runAndWait(extendPayload);
+      assert.equal(silentConflictStatus?.status, 'failed');
+      assert.match(silentConflictStatus?.error ?? '', /no audio track.*@Audio1/i);
+      assert.equal(uploadedKeys.length, uploadsBeforeSilentConflict, 'silent source conflict must fail before uploading temp objects');
+
+      // Silent source video + includeSourceAudio: true + NO explicit audio refs succeeds gracefully
+      const silentSoloStatus = await runAndWait(videoPayload({
+        modelId: 'meta/muse-video-2',
+        ratio: '16:9',
+        res: '720p',
+        length: 10,
+        prompt: 'The previous video is the input video. Continue the silent shot.',
+        params: { task: 'extend' },
+        extension: { sourceMode: 'tail_5s', includeSourceAudio: true },
+        references: [
+          { id: 'vid-src', intent: 'source_video', media: { provider: 'byteplus-tos', key: sourceKey, contentType: 'video/mp4', size: 500, createdAt: new Date().toISOString() } }
+        ]
+      }));
+      assert.equal(silentSoloStatus?.status, 'complete');
+      assert.equal((seenAdapterRefs.at(-1) ?? []).length, 1);
+      sourceIsSilent = false;
+
+      // 128 MiB audio cap is enforced via pre-flight storage.headObject BEFORE video preprocessing/uploads even when client spoofs size: 1
+      headObjectSizeOverride = 129 * 1024 * 1024;
+      const preprocessBeforeOversized = seenPreprocessCalls.length;
+      const uploadsBeforeOversized = uploadedKeys.length;
+      const oversizedAudioStatus = await runAndWait({
+        ...extendPayload,
+        references: [
+          { id: 'vid-src', intent: 'source_video', media: { provider: 'byteplus-tos', key: sourceKey, contentType: 'video/mp4', size: 500, createdAt: new Date().toISOString() } },
+          { id: 'aud-spoof', intent: 'audio_reference', media: { provider: 'byteplus-tos', key: uploadedWavKey, contentType: 'audio/wav', size: 1, createdAt: new Date().toISOString() } }
+        ]
+      });
+      assert.equal(oversizedAudioStatus?.status, 'failed');
+      assert.match(oversizedAudioStatus?.error ?? '', /128 MiB/);
+      assert.equal(seenPreprocessCalls.length, preprocessBeforeOversized, 'oversized uploaded audio must fail before video preprocessing');
+      assert.equal(uploadedKeys.length, uploadsBeforeOversized, 'oversized uploaded audio must fail before uploading temp objects');
+      headObjectSizeOverride = null;
+
+      // Exact 128 MiB uploaded audio + required source audio / video-to-audio must fail BEFORE downloading or preprocessing videos
+      headObjectSizeOverride = 128 * 1024 * 1024;
+      const preprocessBeforeExhausted = seenPreprocessCalls.length;
+      const exhaustedStatus = await runAndWait(extendPayload);
+      assert.equal(exhaustedStatus?.status, 'failed');
+      assert.match(exhaustedStatus?.error ?? '', /128 MiB/);
+      assert.equal(seenPreprocessCalls.length, preprocessBeforeExhausted, 'exhausted audio budget must fail before video preprocessing');
+      headObjectSizeOverride = null;
+
+      // Verify BytePlusTosStorageAdapter.headObject rejects missing Content-Length header
+      const prevAk = process.env.BYTEPLUS_TOS_ACCESS_KEY_ID;
+      const prevSk = process.env.BYTEPLUS_TOS_SECRET_ACCESS_KEY;
+      process.env.BYTEPLUS_TOS_ACCESS_KEY_ID = 'test-ak';
+      process.env.BYTEPLUS_TOS_SECRET_ACCESS_KEY = 'test-sk';
+      try {
+        const tosWithNoLength = new BytePlusTosStorageAdapter(
+          testConfig().storage.byteplusTos,
+          async () => new Response(null, { status: 200 })
+        );
+        await assert.rejects(
+          tosWithNoLength.headObject({ key: uploadedWavKey }),
+          /content-length/i
+        );
+      } finally {
+        if (prevAk === undefined) delete process.env.BYTEPLUS_TOS_ACCESS_KEY_ID;
+        else process.env.BYTEPLUS_TOS_ACCESS_KEY_ID = prevAk;
+        if (prevSk === undefined) delete process.env.BYTEPLUS_TOS_SECRET_ACCESS_KEY;
+        else process.env.BYTEPLUS_TOS_SECRET_ACCESS_KEY = prevSk;
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
+    }
   });
 });

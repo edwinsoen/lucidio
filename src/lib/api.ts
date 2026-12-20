@@ -77,10 +77,14 @@ export const api = {
   models() {
     return jsonFetch<ModelsResponse>('/api/models');
   },
-  async uploadReference(modelId: string, file: File): Promise<StoredMediaAsset> {
+  async uploadReference(modelId: string, file: File, contentType?: string): Promise<StoredMediaAsset> {
     let response: Response;
     try {
-      response = await fetch(`/api/references/upload?modelId=${encodeURIComponent(modelId)}`, { method: 'POST', headers: { 'Content-Type': file.type }, body: file });
+      response = await fetch(`/api/references/upload?modelId=${encodeURIComponent(modelId)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': contentType || file.type },
+        body: file
+      });
     } catch (error) {
       throw new Error(`Reference upload failed: ${error instanceof Error ? error.message : String(error)}`);
     }
