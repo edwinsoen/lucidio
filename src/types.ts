@@ -46,6 +46,7 @@ export interface VideoExtensionInputSpec {
   minSeconds?: number;
   maxSeconds?: number;
   fps?: number;
+  frameGroupSize?: number;
   zeroRotation?: boolean;
   exactResolutionByRatio?: Record<string, string>;
 }
