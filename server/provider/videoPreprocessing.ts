@@ -13,15 +13,17 @@ const FRAMECRC_MAX_STDOUT_BYTES = 16 * 1024 * 1024;
 export const WAV_HEADER_BYTES = 44;
 
 const EXTENSION_VIDEO_CODEC = 'libx264';
-const EXTENSION_VIDEO_PRESET = 'slow';
+const EXTENSION_VIDEO_PRESET = 'medium';
 const EXTENSION_VIDEO_CRF = '12';
+const EXTENSION_VIDEO_MAXRATE = '20M';
+const EXTENSION_VIDEO_BUFSIZE = '40M';
 const EXTENSION_AUDIO_BITRATE = '256k';
 const EXTENSION_AUDIO_CHANNELS = '2';
 const EXTENSION_AUDIO_SAMPLE_RATE = '48000';
 
 const VALID_COLOR_RANGES = new Set(['tv', 'pc']);
 const VALID_COLOR_SPACES = new Set([
-  'rgb', 'bt709', 'fcc', 'bt470bg', 'smpte170m', 'smpte240m',
+  'bt709', 'fcc', 'bt470bg', 'smpte170m', 'smpte240m',
   'ycgco', 'bt2020nc', 'bt2020c', 'smpte2085',
   'chroma-derived-nc', 'chroma-derived-c', 'ictcp'
 ]);
@@ -36,6 +38,10 @@ const VALID_COLOR_TRCS = new Set([
   'iec61966-2-1', 'bt2020-10', 'bt2020-12', 'smpte2084',
   'smpte428', 'arib-std-b67'
 ]);
+const TRC_ALIASES: Record<string, string> = {
+  bt470m: 'gamma22',
+  bt470bg: 'gamma28'
+};
 
 const COLLAPSED_COLOR_TAGS: Record<string, { colorSpace?: string; colorPrimaries?: string; colorTrc?: string }> = {
   bt709: { colorSpace: 'bt709', colorPrimaries: 'bt709', colorTrc: 'bt709' },
@@ -636,10 +642,13 @@ export function createVideoPreprocessor(options: VideoPreprocessorOptions = {}):
       const frameGroupSize = input.spec?.frameGroupSize;
       const requiresZeroRotation = Boolean(input.spec?.zeroRotation);
 
+      const isRgbPixFmt = Boolean(probe.pixFmt && /^(?:gbr|rgb|bgr|argb|abgr|rgba|bgra)/i.test(probe.pixFmt));
+      const isFullRangeInput = probe.colorRange === 'pc' || Boolean(probe.pixFmt && /^yuvj/i.test(probe.pixFmt));
       const containerOk = probe.containerFormats.some((fmt) => fmt === 'mp4' || fmt === 'mov');
       const codecOk = probe.videoCodec === 'h264';
       const audioCodecOk = !probe.hasAudio || probe.audioCodec === 'aac';
       const pixFmtOk = probe.pixFmt === 'yuv420p';
+      const colorRangeOk = !isFullRangeInput;
       const sarOk = !probe.sar || probe.sar === '1:1';
       const dimsMatch = !targetDims || (probe.width === targetDims.width && probe.height === targetDims.height && sarOk);
       const fpsMatch = !targetFps || (
@@ -673,7 +682,7 @@ export function createVideoPreprocessor(options: VideoPreprocessorOptions = {}):
         };
       };
 
-      if (!trimPlan.needsTrim && containerOk && codecOk && audioCodecOk && pixFmtOk && dimsMatch && fpsMatch && rotationOk) {
+      if (!trimPlan.needsTrim && containerOk && codecOk && audioCodecOk && pixFmtOk && colorRangeOk && dimsMatch && fpsMatch && rotationOk) {
         const sourceAudio = await readExtractedAudio();
         return {
           normalized: false,
@@ -688,16 +697,31 @@ export function createVideoPreprocessor(options: VideoPreprocessorOptions = {}):
         const args = ['-nostdin', '-loglevel', 'error', '-y'];
         const useFrameTrim = plan.startFrame !== undefined && plan.endFrame !== undefined;
 
+        const scaleColorOpts: string[] = [];
+        if (isRgbPixFmt) {
+          scaleColorOpts.push('out_color_matrix=bt709', 'out_range=limited');
+        } else if (isFullRangeInput) {
+          scaleColorOpts.push('in_range=full', 'out_range=limited');
+        }
+        const scaleColorSuffix = scaleColorOpts.length ? `:${scaleColorOpts.join(':')}` : '';
+
         const spatialFilters: string[] = [];
         if (needsSpatialNormalization && targetDims) {
           if (!sarOk) {
             spatialFilters.push('scale=trunc(iw*sar/2)*2:ih');
           }
           spatialFilters.push(
-            `scale=${targetDims.width}:${targetDims.height}:force_original_aspect_ratio=decrease`,
+            `scale=${targetDims.width}:${targetDims.height}:force_original_aspect_ratio=decrease${scaleColorSuffix}`
+          );
+          if (scaleColorOpts.length) {
+            spatialFilters.push('format=yuv420p');
+          }
+          spatialFilters.push(
             `pad=${targetDims.width}:${targetDims.height}:(ow-iw)/2:(oh-ih)/2`,
             'setsar=1'
           );
+        } else if (scaleColorOpts.length) {
+          spatialFilters.push(`scale=iw:ih${scaleColorSuffix}`, 'format=yuv420p');
         }
 
         if (useFrameTrim) {
@@ -717,8 +741,10 @@ export function createVideoPreprocessor(options: VideoPreprocessorOptions = {}):
 
           const filterParts = [`[0:V:0]${videoFilters.join(',')}[v]`];
           if (needsAudioTrim) {
+            const audioStart = plan.audioStartSeconds!.toFixed(6);
+            const audioEnd = plan.audioEndSeconds!.toFixed(6);
             filterParts.push(
-              `[0:a:0]atrim=start=${plan.audioStartSeconds!.toFixed(6)}:end=${plan.audioEndSeconds!.toFixed(6)},asetpts=PTS-STARTPTS[a]`
+              `[0:a:0]atrim=start=${audioStart}:end=${audioEnd},asetpts=PTS-${audioStart}/TB,aresample=async=1:first_pts=0[a]`
             );
           }
 
@@ -755,13 +781,17 @@ export function createVideoPreprocessor(options: VideoPreprocessorOptions = {}):
           '-c:v', EXTENSION_VIDEO_CODEC,
           '-preset', EXTENSION_VIDEO_PRESET,
           '-crf', EXTENSION_VIDEO_CRF,
+          '-maxrate', EXTENSION_VIDEO_MAXRATE,
+          '-bufsize', EXTENSION_VIDEO_BUFSIZE,
           '-pix_fmt', 'yuv420p'
         );
         if (targetFps) {
           args.push('-r', String(targetFps));
         }
-        if (probe.colorSpace) {
-          args.push('-colorspace', probe.colorSpace);
+        const outColorSpace = isRgbPixFmt ? 'bt709' : probe.colorSpace;
+        const outColorRange = (isRgbPixFmt || isFullRangeInput || probe.colorRange === 'tv') ? 'tv' : undefined;
+        if (outColorSpace) {
+          args.push('-colorspace', outColorSpace);
         }
         if (probe.colorPrimaries) {
           args.push('-color_primaries', probe.colorPrimaries);
@@ -769,8 +799,8 @@ export function createVideoPreprocessor(options: VideoPreprocessorOptions = {}):
         if (probe.colorTrc) {
           args.push('-color_trc', probe.colorTrc);
         }
-        if (probe.colorRange) {
-          args.push('-color_range', probe.colorRange);
+        if (outColorRange) {
+          args.push('-color_range', outColorRange);
         }
         if (probe.hasAudio) {
           args.push(
@@ -784,66 +814,85 @@ export function createVideoPreprocessor(options: VideoPreprocessorOptions = {}):
         await runFfmpeg(ffmpeg, args, { timeoutMs, signal: input.signal, label: 'Video extension preprocessing' });
       };
 
-      await encode(trimPlan);
+      const inspectOutput = async (): Promise<{ bounds: FramecrcVideoBounds | null; hasPlayableVideo: boolean; durationSeconds: number }> => {
+        const bounds = await probeVideoStreamBounds(outputPath, input.signal);
+        if (bounds !== null) {
+          return {
+            bounds,
+            hasPlayableVideo: bounds.frameCount > 0 && bounds.durationSeconds > 0,
+            durationSeconds: bounds.durationSeconds
+          };
+        }
+        const outProbe = await probePath(outputPath, input.signal);
+        return {
+          bounds: null,
+          hasPlayableVideo: outProbe.hasVideo && outProbe.durationSeconds > 0,
+          durationSeconds: outProbe.hasVideo ? outProbe.durationSeconds : 0
+        };
+      };
 
-      let outBounds: FramecrcVideoBounds | null = null;
-      const expectedFrames = trimPlan.startFrame !== undefined && trimPlan.endFrame !== undefined
-        ? trimPlan.endFrame - trimPlan.startFrame
+      let activePlan = trimPlan;
+      await encode(activePlan);
+
+      let outputInfo = await inspectOutput();
+      const expectedFrames = activePlan.startFrame !== undefined && activePlan.endFrame !== undefined
+        ? activePlan.endFrame - activePlan.startFrame
         : undefined;
-      const shouldInspectOutBounds = Boolean(
-        (trimPlan.needsTrim && minSeconds !== undefined)
-        || expectedFrames !== undefined
-      );
-      if (shouldInspectOutBounds) {
-        outBounds = await probeVideoStreamBounds(outputPath, input.signal);
-        const frameMismatch = expectedFrames !== undefined
-          && outBounds !== null
-          && outBounds.frameCount > 0
-          && (
-            outBounds.frameCount !== expectedFrames
-            || (frameGroupSize !== undefined && frameGroupSize > 1 && outBounds.frameCount % frameGroupSize !== 0)
-          );
-        if (targetFps && trimPlan.startFrame !== undefined && frameMismatch && outBounds) {
-          // If an fps-converted / VFR stream produced slightly fewer or more frames than estimated,
-          // re-trim once using the measured post-conversion frame total so we keep exact tail frames
-          // and whole temporal groups through the true final frame.
-          const measuredTotalFrames = trimPlan.startFrame + outBounds.frameCount;
-          const adjustedPlan = computeExtensionTrimPlan({
-            ...trimPlanInput,
-            sourceFrameCount: measuredTotalFrames,
-            fpsMatch: true
-          });
-          if (adjustedPlan.startFrame !== trimPlan.startFrame) {
-            await encode(adjustedPlan);
-            outBounds = await probeVideoStreamBounds(outputPath, input.signal);
-          }
+      const frameMismatch = expectedFrames !== undefined
+        && outputInfo.bounds !== null
+        && outputInfo.bounds.frameCount > 0
+        && (
+          outputInfo.bounds.frameCount !== expectedFrames
+          || (frameGroupSize !== undefined && frameGroupSize > 1 && outputInfo.bounds.frameCount % frameGroupSize !== 0)
+        );
+      if (targetFps && activePlan.startFrame !== undefined && frameMismatch && outputInfo.bounds) {
+        // If an fps-converted / VFR stream produced slightly fewer or more frames than estimated,
+        // re-trim once using the measured post-conversion frame total so we keep exact tail frames
+        // and whole temporal groups through the true final frame.
+        const measuredTotalFrames = activePlan.startFrame + outputInfo.bounds.frameCount;
+        const adjustedPlan = computeExtensionTrimPlan({
+          ...trimPlanInput,
+          sourceFrameCount: measuredTotalFrames,
+          fpsMatch: true
+        });
+        if (adjustedPlan.startFrame !== activePlan.startFrame) {
+          activePlan = adjustedPlan;
+          await encode(activePlan);
+          outputInfo = await inspectOutput();
         }
       }
 
-      if (trimPlan.needsTrim && minSeconds !== undefined) {
-        const outVideoDuration = outBounds?.durationSeconds
-          ?? (await probePath(outputPath, input.signal)).durationSeconds;
-        if (outVideoDuration < minSeconds - DURATION_GRACE_SECONDS) {
-          const canUseFullVideo = maxSeconds === undefined || maxObservedDuration <= maxSeconds + DURATION_GRACE_SECONDS;
-          if (!exceedsTailVideo && canUseFullVideo) {
-            const fullPlan = computeExtensionTrimPlan({
-              ...trimPlanInput,
-              sourceMode: 'full_video',
-              frameGroupSize: undefined
-            });
-            await encode(fullPlan);
-            const fallbackVideoDuration = (await probeVideoStreamBounds(outputPath, input.signal))?.durationSeconds
-              ?? (await probePath(outputPath, input.signal)).durationSeconds;
-            if (fallbackVideoDuration < minSeconds - DURATION_GRACE_SECONDS) {
-              throw new VideoProviderError(
-                `Source video stream is shorter than ${minSeconds}s after normalization; ${input.modelName} requires at least ${minSeconds}s.`
-              );
-            }
-          } else {
+      const canUseFullVideo = maxSeconds === undefined || maxObservedDuration <= maxSeconds + DURATION_GRACE_SECONDS;
+      const outTooShort = !outputInfo.hasPlayableVideo
+        || (minSeconds !== undefined && outputInfo.durationSeconds < minSeconds - DURATION_GRACE_SECONDS);
+
+      if (outTooShort) {
+        if (activePlan.needsTrim && !exceedsTailVideo && canUseFullVideo) {
+          activePlan = computeExtensionTrimPlan({
+            ...trimPlanInput,
+            sourceMode: 'full_video',
+            frameGroupSize: undefined
+          });
+          await encode(activePlan);
+          outputInfo = await inspectOutput();
+          if (!outputInfo.hasPlayableVideo) {
+            throw new VideoProviderError('Video extension preprocessing produced no playable video frames.');
+          }
+          if (minSeconds !== undefined && outputInfo.durationSeconds < minSeconds - DURATION_GRACE_SECONDS) {
             throw new VideoProviderError(
-              `Trimmed ${tailSeconds}s tail segment was shorter than ${minSeconds}s; ${input.modelName} requires at least ${minSeconds}s.${exceedsTailVideo && canUseFullVideo ? ' Switch to "Full video" mode instead.' : ''}`
+              `Source video stream is shorter than ${minSeconds}s after normalization; ${input.modelName} requires at least ${minSeconds}s.`
             );
           }
+        } else if (!outputInfo.hasPlayableVideo) {
+          throw new VideoProviderError('Video extension preprocessing produced no playable video frames.');
+        } else if (activePlan.needsTrim && minSeconds !== undefined) {
+          throw new VideoProviderError(
+            `Trimmed ${tailSeconds}s tail segment was shorter than ${minSeconds}s; ${input.modelName} requires at least ${minSeconds}s.${exceedsTailVideo && canUseFullVideo ? ' Switch to "Full video" mode instead.' : ''}`
+          );
+        } else if (minSeconds !== undefined) {
+          throw new VideoProviderError(
+            `Source video stream is shorter than ${minSeconds}s after normalization; ${input.modelName} requires at least ${minSeconds}s.`
+          );
         }
       }
 
@@ -911,10 +960,10 @@ function parseVideoColorMetadata(raw: string): VideoColorMetadata {
     if (token.includes('/')) {
       const parts = token.split('/').map((part) => part.trim());
       if (parts.length === 3) {
-        const space = parts[0] === 'gbr' ? 'rgb' : parts[0];
-        if (!result.colorSpace && VALID_COLOR_SPACES.has(space)) result.colorSpace = space;
+        if (!result.colorSpace && VALID_COLOR_SPACES.has(parts[0])) result.colorSpace = parts[0];
         if (!result.colorPrimaries && VALID_COLOR_PRIMARIES.has(parts[1])) result.colorPrimaries = parts[1];
-        if (!result.colorTrc && VALID_COLOR_TRCS.has(parts[2])) result.colorTrc = parts[2];
+        const trc = TRC_ALIASES[parts[2]] ?? parts[2];
+        if (!result.colorTrc && VALID_COLOR_TRCS.has(trc)) result.colorTrc = trc;
       }
       continue;
     }

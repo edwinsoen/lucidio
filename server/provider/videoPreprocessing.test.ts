@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import ffmpegStatic from 'ffmpeg-static';
-import { loadModelCatalog } from '../modelCatalog.js';
+import { CatalogError, loadModelCatalog } from '../modelCatalog.js';
 import { VideoProviderError } from './videoAdapter.js';
 import {
   computeExtensionTrimPlan,
@@ -113,6 +113,35 @@ Input #0, mov,mp4, from 'partial.mp4':
     assert.equal(partialUnknown.colorPrimaries, undefined);
     assert.equal(partialUnknown.colorTrc, undefined);
 
+    const gbrTriple = parseFfmpegProbeOutput(`
+Input #0, mov,mp4, from 'rgb.mp4':
+  Duration: 00:00:05.00, start: 0.000000
+  Stream #0:0: Video: h264, gbrp(pc, gbr/bt709/bt709, progressive), 1280x720 [SAR 1:1 DAR 16:9], 24 fps, 24 tbr
+`);
+    assert.equal(gbrTriple.pixFmt, 'gbrp');
+    assert.equal(gbrTriple.colorRange, 'pc');
+    assert.equal(gbrTriple.colorSpace, undefined);
+    assert.equal(gbrTriple.colorPrimaries, 'bt709');
+    assert.equal(gbrTriple.colorTrc, 'bt709');
+
+    const trcAliases = parseFfmpegProbeOutput(`
+Input #0, mov,mp4, from 'ntsc.mp4':
+  Duration: 00:00:05.00, start: 0.000000
+  Stream #0:0: Video: h264, yuv420p(tv, smpte170m/bt470m/bt470m, progressive), 1280x720 [SAR 1:1 DAR 16:9], 24 fps, 24 tbr
+`);
+    assert.equal(trcAliases.colorSpace, 'smpte170m');
+    assert.equal(trcAliases.colorPrimaries, 'bt470m');
+    assert.equal(trcAliases.colorTrc, 'gamma22');
+
+    const palTriple = parseFfmpegProbeOutput(`
+Input #0, mov,mp4, from 'pal.mp4':
+  Duration: 00:00:05.00, start: 0.000000
+  Stream #0:0: Video: h264, yuv420p(tv, bt470bg/bt470bg/bt470bg, progressive), 1280x720 [SAR 1:1 DAR 16:9], 24 fps, 24 tbr
+`);
+    assert.equal(palTriple.colorSpace, 'bt470bg');
+    assert.equal(palTriple.colorPrimaries, 'bt470bg');
+    assert.equal(palTriple.colorTrc, 'gamma28');
+
     const vfrSample = `
 Input #0, mov,mp4, from 'vfr.mp4':
   Duration: 00:00:06.00, start: 0.000000
@@ -125,6 +154,25 @@ Input #0, mov,mp4, from 'vfr.mp4':
     assert.equal(parsedVfr.colorSpace, undefined);
     assert.equal(parsedVfr.colorPrimaries, undefined);
     assert.equal(parsedVfr.colorTrc, undefined);
+  });
+
+  it('rejects invalid extensionInput.frameGroupSize values in model catalog YAML', () => {
+    const baseYaml = fs.readFileSync(path.resolve(process.cwd(), 'server/model-catalog.yaml'), 'utf8');
+    assert.ok(baseYaml.includes('frameGroupSize: 8'), 'expected frameGroupSize: 8 in server/model-catalog.yaml');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lucidio-test-catalog-'));
+    try {
+      for (const badValue of ['0', '-8', '2.5', '"8"']) {
+        const tmpYaml = path.join(dir, `catalog-${badValue.replace(/[^a-z0-9]/gi, '_')}.yaml`);
+        fs.writeFileSync(tmpYaml, baseYaml.replace('frameGroupSize: 8', `frameGroupSize: ${badValue}`));
+        assert.throws(
+          () => loadModelCatalog(tmpYaml),
+          (err: unknown) => err instanceof CatalogError && /frameGroupSize/.test(err.details ?? err.message),
+          `expected CatalogError for frameGroupSize: ${badValue}`
+        );
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('parses exact video stream bounds and playable frame count from framecrc output including B-frame reordering and blank PTS columns', () => {
@@ -890,6 +938,217 @@ describe('videoPreprocessing with ffmpeg', { skip: !ffmpegBinary }, () => {
     const shortAudioBounds = parseFramecrcVideoBounds(shortAudioFrames.stdout);
     assert.ok(shortAudioBounds);
     assert.equal(shortAudioBounds!.frameCount, 120);
+  });
+
+  it('normalizes full-range (yuvj420p/pc and yuv420p/pc) clips to TV-range yuv420p without contrast washout and enables subsequent pass-through', async () => {
+    const samplePixelRgb = (mp4Bytes: Buffer, x: number, y: number): [number, number, number] => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lucidio-test-pc-'));
+      try {
+        const p = path.join(dir, 'clip.mp4');
+        fs.writeFileSync(p, mp4Bytes);
+        const res = spawnSync(ffmpegBinary!, [
+          '-nostdin', '-loglevel', 'error', '-i', p,
+          '-vframes', '1', '-vf', `crop=2:2:${x}:${y}`, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'
+        ]);
+        assert.equal(res.status, 0, res.stderr?.toString());
+        return [res.stdout[0], res.stdout[1], res.stdout[2]];
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    // Split-frame black (left) + white (right) encoded as full-range yuvj420p(pc, bt709).
+    const fullRangeJpeg = synthMedia([
+      '-f', 'lavfi', '-i', 'color=c=black:s=640x720:r=24:d=5',
+      '-f', 'lavfi', '-i', 'color=c=white:s=640x720:r=24:d=5',
+      '-filter_complex', '[0:v][1:v]hstack=inputs=2[v]',
+      '-map', '[v]',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuvj420p',
+      '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'pc'
+    ], 'mp4');
+
+    const gen1 = await preprocessor.prepareExtensionSourceVideo({
+      bytes: fullRangeJpeg,
+      sourceMode: 'full_video',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(gen1.normalized, true);
+    const gen1Probe = await probe(gen1.bytes!, 'mp4');
+    assert.equal(gen1Probe.pixFmt, 'yuv420p');
+    assert.equal(gen1Probe.colorRange, 'tv');
+    assert.equal(gen1Probe.colorSpace, 'bt709');
+    const [bR, bG, bB] = samplePixelRgb(gen1.bytes!, 100, 360);
+    const [wR, wG, wB] = samplePixelRgb(gen1.bytes!, 900, 360);
+    assert.ok(bR <= 8 && bG <= 8 && bB <= 8, `expected true black without TV/PC washout, got RGB(${bR},${bG},${bB})`);
+    assert.ok(wR >= 245 && wG >= 245 && wB >= 245, `expected true white without TV/PC washout, got RGB(${wR},${wG},${wB})`);
+
+    // Subsequent full_video hop must pass through without re-encoding.
+    const gen2PassThrough = await preprocessor.prepareExtensionSourceVideo({
+      bytes: gen1.bytes!,
+      sourceMode: 'full_video',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(gen2PassThrough.normalized, false);
+
+    // Full-range yuv420p(pc, bt709) (not yuvj420p) must also normalize to tv range without washout.
+    const fullRangeYuv420p = synthMedia([
+      '-f', 'lavfi', '-i', 'color=c=black:s=1280x720:r=24:d=5',
+      '-vf', 'scale=out_range=full',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'pc'
+    ], 'mp4');
+    const normPc = await preprocessor.prepareExtensionSourceVideo({
+      bytes: fullRangeYuv420p,
+      sourceMode: 'full_video',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(normPc.normalized, true);
+    const normPcProbe = await probe(normPc.bytes!, 'mp4');
+    assert.equal(normPcProbe.pixFmt, 'yuv420p');
+    assert.equal(normPcProbe.colorRange, 'tv');
+    const [pcR, pcG, pcB] = samplePixelRgb(normPc.bytes!, 100, 360);
+    assert.ok(pcR <= 8 && pcG <= 8 && pcB <= 8, `expected true black for yuv420p(pc), got RGB(${pcR},${pcG},${pcB})`);
+  });
+
+  it('converts RGB/GBR (libx264rgb) sources to valid BT.709 limited-range yuv420p without stamping invalid gbr matrix', async () => {
+    const rgbSource = synthMedia([
+      '-f', 'lavfi', '-i', 'color=c=red:s=640x480:r=24:d=5',
+      '-c:v', 'libx264rgb', '-preset', 'ultrafast', '-pix_fmt', 'gbrp',
+      '-colorspace', 'rgb', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'pc'
+    ], 'mp4');
+
+    const prepared = await preprocessor.prepareExtensionSourceVideo({
+      bytes: rgbSource,
+      sourceMode: 'full_video',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(prepared.normalized, true);
+    const outProbe = await probe(prepared.bytes!, 'mp4');
+    assert.equal(outProbe.width, 1280);
+    assert.equal(outProbe.height, 720);
+    assert.equal(outProbe.pixFmt, 'yuv420p');
+    assert.equal(outProbe.colorRange, 'tv');
+    assert.equal(outProbe.colorSpace, 'bt709');
+    assert.equal(outProbe.colorPrimaries, 'bt709');
+    assert.equal(outProbe.colorTrc, 'bt709');
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lucidio-test-gbr-'));
+    try {
+      const p = path.join(dir, 'out.mp4');
+      fs.writeFileSync(p, prepared.bytes!);
+      const sampleAt = (x: number, y: number): [number, number, number] => {
+        const res = spawnSync(ffmpegBinary!, [
+          '-nostdin', '-loglevel', 'error', '-i', p,
+          '-vframes', '1', '-vf', `crop=2:2:${x}:${y}`, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'
+        ]);
+        assert.equal(res.status, 0, res.stderr?.toString());
+        return [res.stdout[0], res.stdout[1], res.stdout[2]];
+      };
+      const [barR, barG, barB] = sampleAt(10, 10);
+      const [cR, cG, cB] = sampleAt(640, 360);
+      assert.ok(barR <= 8 && barG <= 8 && barB <= 8, `expected legal black pillarbox bar, got RGB(${barR},${barG},${barB})`);
+      assert.ok(cR >= 220 && cG <= 30 && cB <= 30, `expected accurate red after GBR->BT.709 conversion, got RGB(${cR},${cG},${cB})`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves delayed audio synchronization when trimming tails in tail_5s mode', async () => {
+    // 6s video with 3s of 440Hz tone starting at t=3.0s; tail_5s ([1.0s, 6.0s]) must keep
+    // 0..2.0s silent and place the tone at 2.0..5.0s (not shifted early to 0..3.0s).
+    const delayedAudioMp4 = synthMedia([
+      '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=24:d=6',
+      '-f', 'lavfi', '-i', 'sine=f=440:d=3',
+      '-filter_complex', '[1:a]asetpts=PTS+3/TB[a]',
+      '-map', '0:v', '-map', '[a]',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac'
+    ], 'mp4');
+
+    const prepared = await preprocessor.prepareExtensionSourceVideo({
+      bytes: delayedAudioMp4,
+      sourceMode: 'tail_5s',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(prepared.normalized, true);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lucidio-test-delaudio-'));
+    try {
+      const p = path.join(dir, 'out.mp4');
+      fs.writeFileSync(p, prepared.bytes!);
+      const meanVolume = (ss: string, dur: string): number => {
+        const res = spawnSync(ffmpegBinary!, [
+          '-nostdin', '-hide_banner', '-ss', ss, '-t', dur, '-i', p,
+          '-af', 'volumedetect', '-f', 'null', '-'
+        ], { encoding: 'utf8' });
+        assert.equal(res.status, 0, res.stderr);
+        const match = res.stderr.match(/mean_volume:\s*(-?[0-9.]+)\s*dB/);
+        assert.ok(match, `expected mean_volume in volumedetect output: ${res.stderr}`);
+        return Number(match![1]);
+      };
+      const leadingDb = meanVolume('0', '1.5');
+      const trailingDb = meanVolume('2.5', '2.0');
+      assert.ok(leadingDb <= -60, `expected silence during 0..1.5s, got ${leadingDb} dB`);
+      assert.ok(trailingDb >= -35, `expected audible tone during 2.5..4.5s, got ${trailingDb} dB`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('re-trims VFR streams via the frameMismatch fallback to keep exact 8-frame alignment through the final frame', async () => {
+    // MKV probes as 24fps/24tbr with 144 packets, while a 0.5s timestamp gap on the final blue
+    // frame expands to 156 frames after fps=24; pass 1 emits 132 frames (off 8-frame alignment),
+    // triggering the measured re-trim fallback to exact 120 frames ending on blue.
+    const vfrMkv = synthMedia([
+      '-f', 'lavfi', '-i', 'color=c=red:s=320x180:r=24:d=3',
+      '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=24:d=3',
+      '-filter_complex', "[0:v][1:v]concat=n=2:v=1:a=0,setpts='if(gte(N,143),PTS+0.5/TB,PTS)'[v]",
+      '-map', '[v]', '-fps_mode', 'passthrough',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p'
+    ], 'mkv');
+
+    const prepared = await preprocessor.prepareExtensionSourceVideo({
+      bytes: vfrMkv,
+      sourceMode: 'tail_5s',
+      targetRatio: '16:9',
+      spec: museSpec,
+      modelName: museModel.displayName
+    });
+    assert.equal(prepared.normalized, true);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lucidio-test-vfr-'));
+    try {
+      const p = path.join(dir, 'out.mp4');
+      fs.writeFileSync(p, prepared.bytes!);
+      const framesRes = spawnSync(ffmpegBinary!, [
+        '-nostdin', '-hide_banner', '-loglevel', 'error', '-i', p,
+        '-map', '0:V:0', '-c', 'copy', '-f', 'framecrc', '-'
+      ], { encoding: 'utf8' });
+      assert.equal(framesRes.status, 0, framesRes.stderr);
+      const bounds = parseFramecrcVideoBounds(framesRes.stdout);
+      assert.ok(bounds);
+      assert.equal(bounds!.frameCount, 120);
+      assert.equal(bounds!.frameCount % 8, 0);
+
+      const rgbRes = spawnSync(ffmpegBinary!, [
+        '-nostdin', '-loglevel', 'error', '-sseof', '-0.1', '-i', p,
+        '-vframes', '1', '-vf', 'scale=16:9', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'
+      ]);
+      assert.equal(rgbRes.status, 0, rgbRes.stderr?.toString());
+      const [r, g, b] = [rgbRes.stdout[0], rgbRes.stdout[1], rgbRes.stdout[2]];
+      assert.ok(b > 200 && r < 40 && g < 40, `expected blue final frame after VFR re-trim, got RGB(${r},${g},${b})`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('aborts an active ffmpeg run cleanly when AbortSignal fires', async () => {
