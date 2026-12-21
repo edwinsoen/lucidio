@@ -606,6 +606,7 @@ models:
         minSeconds: 4
         maxSeconds: 30
         fps: 24
+        frameGroupSize: 8
         zeroRotation: true
         exactResolutionByRatio:
           '16:9': 1280x720

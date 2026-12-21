@@ -39,6 +39,7 @@ export interface VideoExtensionInputSpec {
   minSeconds?: number;
   maxSeconds?: number;
   fps?: number;
+  frameGroupSize?: number;
   zeroRotation?: boolean;
   exactResolutionByRatio?: Record<string, string>;
 }
@@ -210,11 +211,16 @@ function validateExtensionInput(value: Record<string, unknown>, label: string): 
       exactResolutionByRatio[ratio] = dim.trim();
     }
   }
+  const frameGroupSize = optionalNumber(value, 'frameGroupSize');
+  if (frameGroupSize !== undefined && (!Number.isInteger(frameGroupSize) || frameGroupSize <= 0)) {
+    throw new CatalogError('Invalid model catalog', `${label}.frameGroupSize must be a positive integer`);
+  }
   return stripUndefined({
     defaultTailSeconds: optionalNumber(value, 'defaultTailSeconds'),
     minSeconds: optionalNumber(value, 'minSeconds'),
     maxSeconds: optionalNumber(value, 'maxSeconds'),
     fps: optionalNumber(value, 'fps'),
+    frameGroupSize,
     zeroRotation: optionalBoolean(value, 'zeroRotation'),
     exactResolutionByRatio
   });
