@@ -102,20 +102,34 @@ export function useStudio() {
         return;
       }
       const uploadedAudioReferences = sceneUploads.filter((reference) => isAudioAsset(reference.media));
+      const resolvedSelectedIntents = refs.map((generation) => resolveReferenceIntent(
+        currentModel,
+        generation,
+        state.referenceSelections?.find((selection) => selection.generationId === generation.id)?.intent
+      ));
+      const includeSourceAudio = effectiveIncludeSourceAudio(currentModel, state.ctl);
+      const sourceAudioSlot = includeSourceAudio ? 1 : 0;
       const maxAudios = currentModel.capabilities.maxReferenceAudios;
       if (maxAudios !== undefined) {
-        const selectedAudioCount = refs.filter(
-          (generation) => resolveReferenceIntent(
-            currentModel,
-            generation,
-            state.referenceSelections?.find((selection) => selection.generationId === generation.id)?.intent
-          ) === 'audio_reference'
-        ).length + uploadedAudioReferences.length;
-        const includeSourceAudio = effectiveIncludeSourceAudio(currentModel, state.ctl);
-        if (selectedAudioCount + (includeSourceAudio ? 1 : 0) >= maxAudios) {
+        const selectedAudioCount = resolvedSelectedIntents.filter((intent) => intent === 'audio_reference').length
+          + uploadedAudioReferences.length;
+        if (selectedAudioCount + sourceAudioSlot >= maxAudios) {
           dispatchUi({
             type: 'api-status',
             apiStatus: `${currentModel.displayName} supports at most ${maxAudios} Audio reference(s)${includeSourceAudio ? ' (including source audio)' : ''}.`
+          });
+          return;
+        }
+      }
+      const maxTotal = currentModel.capabilities.maxTotalReferences;
+      if (maxTotal !== undefined) {
+        const nonFrameTotal = resolvedSelectedIntents.filter(
+          (intent) => intent === 'image_reference' || intent === 'source_video' || intent === 'audio_reference'
+        ).length + uploadedAudioReferences.length + sourceAudioSlot;
+        if (nonFrameTotal >= maxTotal) {
+          dispatchUi({
+            type: 'api-status',
+            apiStatus: `${currentModel.displayName} supports at most ${maxTotal} reference(s) in total.`
           });
           return;
         }

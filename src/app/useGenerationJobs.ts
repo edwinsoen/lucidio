@@ -3,7 +3,7 @@ import type { AppState, Generation, GenerationReferenceSelection, ModelCatalog, 
 import { api, type GenerateStatusResponse } from '../lib/api';
 import { PALS } from '../lib/data';
 import { isAudioAsset, isImageAsset, isVideoAsset, MAX_TOTAL_AUDIO_REFERENCE_BYTES, postGenerationStageProgressLabel, storedMediaAssetPayload } from '../lib/generationMedia';
-import { modeLabel, modelById, resolveExtensionOptions, supportsAudioReference, supportsLocalReferenceUpload } from '../lib/modelCatalog';
+import { activeTaskForControls, activeTaskRule, modeLabel, modelById, resolveExtensionOptions, supportsAudioReference, supportsLocalReferenceUpload } from '../lib/modelCatalog';
 import { notifyGenerationComplete, requestGenerationNotificationPermission } from '../lib/notifications';
 import { recordUsage } from '../lib/usageMeter';
 import { defaultReferenceIntent, referenceIntentOptions, resolveReferenceIntent, validateVideoReferenceCombination } from '../lib/referenceIntents';
@@ -371,13 +371,19 @@ export function useGenerationJobs({
       }
       const resolvedExtension = resolveExtensionOptions(model, snapshot.ctl);
       if (snapshot.ctl.mode === 'video') {
+        const activeTask = activeTaskForControls(model, snapshot.ctl);
+        const taskRule = activeTaskRule(model, snapshot.ctl);
         const combinationError = validateVideoReferenceCombination(
           references.map((reference) => reference.intent).filter((intent): intent is NonNullable<typeof intent> => Boolean(intent)),
           {
-            task: resolvedExtension ? 'extend' : snapshot.ctl.params.task,
+            task: activeTask,
+            omniReferenceTaskType: snapshot.ctl.params.omni_reference_task_type,
+            onlySourceVideoReferences: taskRule?.onlySourceVideoReferences,
             maxReferenceImages: model.capabilities.maxReferenceImages,
             maxReferenceVideos: model.capabilities.maxReferenceVideos,
             maxReferenceAudios: model.capabilities.maxReferenceAudios,
+            maxTotalReferences: model.capabilities.maxTotalReferences,
+            audioReferenceRequiresVisual: model.capabilities.audioReferenceRequiresVisual,
             includeSourceAudio: Boolean(resolvedExtension?.includeSourceAudio),
             modelName: model.displayName
           }
@@ -385,6 +391,40 @@ export function useGenerationJobs({
         if (combinationError) {
           dispatchUi({ type: 'api-status', apiStatus: combinationError });
           return false;
+        }
+        if (
+          model.provider === 'openrouter'
+          && model.family === 'veo'
+          && references.some((reference) => reference.intent === 'image_reference')
+          && snapshot.ctl.length !== 8
+        ) {
+          dispatchUi({ type: 'api-status', apiStatus: `${model.displayName} requires 8s duration when using Image references.` });
+          return false;
+        }
+        const sourceVideo = references.find((reference) => reference.intent === 'source_video');
+        const srcDuration = sourceVideo?.media.durationSeconds;
+        if (srcDuration !== undefined && Number.isFinite(srcDuration)) {
+          if (activeTask === 'edit' && taskRule?.maxSourceVideoSeconds !== undefined && srcDuration > taskRule.maxSourceVideoSeconds + 0.02) {
+            dispatchUi({ type: 'api-status', apiStatus: `${model.displayName} edit accepts source videos up to ${taskRule.maxSourceVideoSeconds}s.` });
+            return false;
+          }
+          if (activeTask === 'extend') {
+            const extSpec = model.capabilities.extensionInput;
+            if (extSpec?.minSeconds !== undefined && srcDuration < extSpec.minSeconds - 0.02) {
+              dispatchUi({ type: 'api-status', apiStatus: `${model.displayName} extend requires a source video of at least ${extSpec.minSeconds}s.` });
+              return false;
+            }
+            if (resolvedExtension?.sourceMode === 'full_video') {
+              if (extSpec?.maxSeconds !== undefined && srcDuration > extSpec.maxSeconds + 0.02) {
+                dispatchUi({ type: 'api-status', apiStatus: `${model.displayName} extend accepts source videos up to ${extSpec.maxSeconds}s.` });
+                return false;
+              }
+              if (model.id === 'google/gemini-omni-1.2-flash' && srcDuration + snapshot.ctl.length > 30 + 0.02) {
+                dispatchUi({ type: 'api-status', apiStatus: `${model.displayName} extend caps combined source + continuation length at 30s.` });
+                return false;
+              }
+            }
+          }
         }
         if (uploadedAudioBytes > MAX_TOTAL_AUDIO_REFERENCE_BYTES) {
           dispatchUi({ type: 'api-status', apiStatus: 'Total audio reference size exceeds the 128 MiB limit.' });

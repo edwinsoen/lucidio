@@ -1192,15 +1192,20 @@ async function prepareVideoJobReferences(input: {
 }): Promise<VideoReferenceInput[]> {
   const { jobs, jobId, validated, storage, videoPreprocessor, keyPrefix, logger, mediaRetryPolicy, tempReferenceKeys, signal } = input;
   const isExtend = validated.providerParams.task === 'extend';
-  const extOpts = isExtend ? (validated.extension ?? { sourceMode: 'tail_5s', includeSourceAudio: false }) : undefined;
   const extensionSpec = validated.model.capabilities.extensionInput;
+  const extOpts = isExtend
+    ? (validated.extension ?? { sourceMode: extensionSpec?.defaultSourceMode ?? 'tail_5s', includeSourceAudio: false })
+    : undefined;
 
   const sourceVideoRefs = validated.references.filter((ref) => ref.intent === 'source_video');
   const imageOrFrameRefs = validated.references.filter((ref) => ref.intent !== 'source_video' && ref.intent !== 'audio_reference');
   const explicitAudioRefs = validated.references.filter((ref) => ref.intent === 'audio_reference');
 
+  const hasFormatConstraints = Boolean(
+    extensionSpec && (extensionSpec.fps !== undefined || extensionSpec.frameGroupSize !== undefined || extensionSpec.zeroRotation || extensionSpec.exactResolutionByRatio)
+  );
   const needsSourcePreprocessing = Boolean(
-    isExtend && extOpts && sourceVideoRefs.length > 0 && (extOpts.sourceMode === 'tail_5s' || extOpts.includeSourceAudio || Boolean(extensionSpec))
+    isExtend && extOpts && sourceVideoRefs.length > 0 && (extOpts.sourceMode === 'tail_5s' || extOpts.includeSourceAudio || hasFormatConstraints)
   );
   const needsVideoAudioExtraction = explicitAudioRefs.some((ref) => isVideoContentType(ref.media.contentType));
 

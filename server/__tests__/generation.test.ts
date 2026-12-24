@@ -770,7 +770,7 @@ describe('generation routes', () => {
     await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
   });
 
-  it('exposes configured OpenRouter video models (Muse Video 2, Wan 3.0) from /api/models with derived referenceIntents', async () => {
+  it('exposes configured OpenRouter video models from /api/models with derived referenceIntents', async () => {
     const app = createTestApp({ catalog, config: testConfig({ includeVideo: true, includeGemini: true, includeOpenRouter: true }), imageAdapter, storageAdapter, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
@@ -778,6 +778,8 @@ describe('generation routes', () => {
     const response = await fetch(`http://127.0.0.1:${address.port}/api/models`);
     const body = await response.json() as { count: number; models: Array<{ id: string; provider: string; modality: string; endpoint: string; capabilities: { referenceIntents?: string[] } }> };
     assert.equal(body.count, catalog.models.length);
+    const openRouterModels = body.models.filter((model) => model.provider === 'openrouter');
+    assert.equal(openRouterModels.length, 24);
 
     const muse = body.models.find((model) => model.id === 'meta/muse-video-2');
     assert.ok(muse);
@@ -789,44 +791,58 @@ describe('generation routes', () => {
     assert.ok(wan);
     assert.equal(wan.provider, 'openrouter');
     assert.equal(wan.endpoint, '/api/v1/videos');
-    assert.deepEqual(wan.capabilities.referenceIntents, ['image_reference', 'first_frame', 'last_frame', 'source_video']);
+    assert.deepEqual(wan.capabilities.referenceIntents, ['image_reference', 'first_frame', 'last_frame', 'source_video', 'audio_reference']);
+
+    const flux31 = body.models.find((model) => model.id === 'black-forest-labs/flux-3-1-video');
+    assert.deepEqual(flux31?.capabilities.referenceIntents, ['image_reference', 'first_frame', 'source_video', 'audio_reference']);
+
+    const veoOr = body.models.find((model) => model.id === 'google/veo-3.1');
+    assert.deepEqual(veoOr?.capabilities.referenceIntents, ['image_reference', 'first_frame', 'last_frame']);
+
+    // Frame-only models must not expose image_reference
+    assert.deepEqual(body.models.find((m) => m.id === 'google/veo-3.1-lite')?.capabilities.referenceIntents, ['first_frame', 'last_frame']);
+    assert.deepEqual(body.models.find((m) => m.id === 'minimax/hailuo-3-max')?.capabilities.referenceIntents, ['first_frame', 'last_frame']);
+    assert.deepEqual(body.models.find((m) => m.id === 'runway/gen-4.5')?.capabilities.referenceIntents, ['first_frame']);
+    assert.deepEqual(body.models.find((m) => m.id === 'black-forest-labs/flux-3-video')?.capabilities.referenceIntents, ['first_frame', 'last_frame', 'source_video']);
     await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
   });
 
+  const imgRef = (idx: number) => ({
+    id: `img-${idx}`,
+    intent: 'image_reference',
+    media: {
+      provider: 'byteplus-tos',
+      key: `generations/job_1/0123456789abcdef01234567-img-${idx}.png`,
+      contentType: 'image/png',
+      size: 120,
+      createdAt: new Date().toISOString()
+    }
+  });
+  const vidRef = (idx: number, durationSeconds?: number) => ({
+    id: `vid-${idx}`,
+    intent: 'source_video',
+    media: {
+      provider: 'byteplus-tos',
+      key: `generations/job_1/0123456789abcdef01234567-vid-${idx}.mp4`,
+      contentType: 'video/mp4',
+      size: 500,
+      ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+      createdAt: new Date().toISOString()
+    }
+  });
+  const uploadedAudioRef = (idx: number, ext: 'wav' | 'mp3' = 'wav') => ({
+    id: `aud-${idx}`,
+    intent: 'audio_reference',
+    media: {
+      provider: 'byteplus-tos',
+      key: `generations/reference/0123456789abcdef01234567-aud-${idx}.${ext}`,
+      contentType: ext === 'wav' ? 'audio/wav' : 'audio/mpeg',
+      size: 2048,
+      createdAt: new Date().toISOString()
+    }
+  });
+
   it('validates OpenRouter Muse Video 2 and Wan 3.0 parameters and reference constraints', () => {
-    const imgRef = (idx: number) => ({
-      id: `img-${idx}`,
-      intent: 'image_reference',
-      media: {
-        provider: 'byteplus-tos',
-        key: `generations/job_1/0123456789abcdef01234567-img-${idx}.png`,
-        contentType: 'image/png',
-        size: 120,
-        createdAt: new Date().toISOString()
-      }
-    });
-    const vidRef = (idx: number) => ({
-      id: `vid-${idx}`,
-      intent: 'source_video',
-      media: {
-        provider: 'byteplus-tos',
-        key: `generations/job_1/0123456789abcdef01234567-vid-${idx}.mp4`,
-        contentType: 'video/mp4',
-        size: 500,
-        createdAt: new Date().toISOString()
-      }
-    });
-    const uploadedAudioRef = (idx: number, ext: 'wav' | 'mp3' = 'wav') => ({
-      id: `aud-${idx}`,
-      intent: 'audio_reference',
-      media: {
-        provider: 'byteplus-tos',
-        key: `generations/reference/0123456789abcdef01234567-aud-${idx}.${ext}`,
-        contentType: ext === 'wav' ? 'audio/wav' : 'audio/mpeg',
-        size: 2048,
-        createdAt: new Date().toISOString()
-      }
-    });
 
     // Muse Video 2: text-to-video, no BytePlus return_last_frame, no generate_audio param
     const museBasic = validateGenerateRequest(videoPayload({
@@ -1011,6 +1027,269 @@ describe('generation routes', () => {
       res: '1080p',
       params: { frame_images: [] }
     }), catalog), (err: unknown) => err instanceof Error && err.message === 'Unsupported parameter' && /managed by the server/.test((err as { details?: string }).details ?? ''));
+  });
+
+  it('validates all frontier OpenRouter video models, extend defaults, taskRules, mixed ref limits, and model-specific couplings', () => {
+    // Smoke-validate default text-to-video request for every OpenRouter video model in the catalog
+    for (const entry of catalog.models.filter((item) => item.provider === 'openrouter')) {
+      const durParam = entry.parameters.find((p) => p.name === 'duration');
+      const resParam = entry.parameters.find((p) => p.name === 'resolution');
+      const ratioParam = entry.parameters.find((p) => p.name === 'ratio');
+      const validated = validateGenerateRequest(videoPayload({
+        modelId: entry.id,
+        ratio: String(ratioParam?.default ?? entry.capabilities.aspectRatios?.[0] ?? '16:9'),
+        res: String(resParam?.default ?? entry.capabilities.resolutions?.[0] ?? '720p'),
+        length: Number(durParam?.default ?? entry.capabilities.durationSeconds?.values?.[0] ?? entry.capabilities.durationSeconds?.minimum ?? 5),
+        audio: Boolean(entry.capabilities.audio)
+      }), catalog);
+      assert.equal(validated.model.id, entry.id);
+    }
+
+    // Seedance 2.6: auto duration (-1), omni_reference_task_type edit omits ratio & enforces -1 + source_video; Flash allows solo audio
+    const seedanceEdit = validateGenerateRequest(videoPayload({
+      modelId: 'bytedance/seedance-2.6',
+      ratio: '21:9',
+      res: '4K',
+      length: -1,
+      params: { omni_reference_task_type: 'edit', watermark: false },
+      references: [vidRef(1)]
+    }), catalog);
+    assert.equal(seedanceEdit.providerParams.duration, -1);
+    assert.equal('ratio' in seedanceEdit.providerParams, false);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'bytedance/seedance-2.6',
+      ratio: '16:9',
+      res: '1080p',
+      length: 5,
+      params: { omni_reference_task_type: 'edit' },
+      references: [vidRef(1)]
+    }), catalog), /Auto duration required for edit/);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'bytedance/seedance-2.6',
+      ratio: '16:9',
+      res: '1080p',
+      length: -1,
+      params: { omni_reference_task_type: 'edit' },
+      references: [imgRef(1)]
+    }), catalog), /Source video required/);
+    assert.doesNotThrow(() => validateGenerateRequest(videoPayload({
+      modelId: 'bytedance/seedance-2.6-flash',
+      ratio: '16:9',
+      res: '720p',
+      length: 5,
+      references: [uploadedAudioRef(1)]
+    }), catalog));
+
+    // HappyWan Prime: 4K HDR vs 1080p HDR, edit omits ratio/duration, extend omits ratio & rejects source audio or non-video refs
+    const hwExtend = validateGenerateRequest(videoPayload({
+      modelId: 'alibaba/happywan-prime',
+      ratio: '16:9',
+      res: '4K',
+      length: 45,
+      params: { dynamic_range: 'hdr', task: 'extend' },
+      references: [vidRef(1, 12)]
+    }), catalog);
+    assert.equal(hwExtend.providerParams.dynamic_range, 'hdr');
+    assert.equal('ratio' in hwExtend.providerParams, false);
+    assert.deepEqual(hwExtend.extension, { sourceMode: 'tail_5s', includeSourceAudio: false });
+    const hwEdit = validateGenerateRequest(videoPayload({
+      modelId: 'alibaba/happywan-prime',
+      ratio: '16:9',
+      res: '1080p',
+      length: 5,
+      params: { task: 'edit' },
+      references: [vidRef(1)]
+    }), catalog);
+    assert.equal('ratio' in hwEdit.providerParams, false);
+    assert.equal('duration' in hwEdit.providerParams, false);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'alibaba/happywan-prime',
+      ratio: '16:9',
+      res: '1080p',
+      length: 5,
+      params: { dynamic_range: 'hdr' }
+    }), catalog), /HDR requires 4K resolution/);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'alibaba/happywan-prime',
+      ratio: '16:9',
+      res: '1080p',
+      length: 5,
+      params: { task: 'extend' },
+      extension: { sourceMode: 'tail_5s', includeSourceAudio: true },
+      references: [vidRef(1)]
+    }), catalog), /Unsupported extension options/);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'alibaba/happywan-prime',
+      ratio: '16:9',
+      res: '1080p',
+      length: 5,
+      params: { task: 'extend' },
+      references: [vidRef(1), imgRef(1)]
+    }), catalog), /Only source video allowed/);
+
+    // FLUX 3.1 Video: quality, always-on audio, maxTotalReferences=8, no last_frame; FLUX 3 Video: draft requires 720p & no image_reference
+    const flux31Ok = validateGenerateRequest(videoPayload({
+      modelId: 'black-forest-labs/flux-3-1-video',
+      ratio: '2:1',
+      res: '2K',
+      length: 12,
+      params: { quality: 'low' },
+      references: [imgRef(1), imgRef(2), imgRef(3), vidRef(1), vidRef(2), uploadedAudioRef(1), uploadedAudioRef(2), uploadedAudioRef(3)]
+    }), catalog);
+    assert.equal(flux31Ok.providerParams.quality, 'low');
+    assert.equal('generate_audio' in flux31Ok.providerParams, false);
+    assert.throws(
+      () => validateGenerateRequest(videoPayload({
+        modelId: 'black-forest-labs/flux-3-1-video',
+        ratio: '16:9',
+        res: '1080p',
+        length: 5,
+        references: [imgRef(1), imgRef(2), imgRef(3), imgRef(4), vidRef(1), vidRef(2), uploadedAudioRef(1), uploadedAudioRef(2), uploadedAudioRef(3)]
+      }), catalog),
+      (err: unknown) => err instanceof Error && /Too many references/.test(err.message) && /at most 8 reference\(s\) in total/.test((err as { details?: string }).details ?? '')
+    );
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'black-forest-labs/flux-3-1-video',
+      ratio: '16:9',
+      res: '1080p',
+      length: 5,
+      references: [{ ...imgRef(1), intent: 'first_frame' }, { ...imgRef(2), intent: 'last_frame' }]
+    }), catalog), /Unsupported reference intent/);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'black-forest-labs/flux-3-video',
+      ratio: '16:9',
+      res: '1080p',
+      length: 5,
+      params: { draft: true }
+    }), catalog), /Draft mode requires 720p resolution/);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'black-forest-labs/flux-3-video',
+      ratio: '16:9',
+      res: '720p',
+      length: 5,
+      references: [imgRef(1)]
+    }), catalog), /Unsupported reference intent/);
+
+    // xAI Grok Imagine Video: edit strips fields & <=8.7s; extend defaults full_video, enforces 2..10s via length OR params.duration, and <=15s source
+    const grokEdit = validateGenerateRequest(videoPayload({
+      modelId: 'x-ai/grok-imagine-video',
+      ratio: '5:2',
+      res: '720p',
+      length: 12,
+      audio: true,
+      params: { task: 'edit' },
+      references: [vidRef(1, 7.5)]
+    }), catalog);
+    assert.equal('resolution' in grokEdit.providerParams, false);
+    assert.equal('ratio' in grokEdit.providerParams, false);
+    assert.equal('duration' in grokEdit.providerParams, false);
+    assert.equal('generate_audio' in grokEdit.providerParams, false);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'x-ai/grok-imagine-video',
+      ratio: '16:9',
+      res: '720p',
+      length: 5,
+      params: { task: 'edit' },
+      references: [vidRef(1, 10)]
+    }), catalog), /Source video too long/);
+    const grokExtend = validateGenerateRequest(videoPayload({
+      modelId: 'x-ai/grok-imagine-video',
+      ratio: '16:9',
+      res: '720p',
+      length: 6,
+      params: { task: 'extend' },
+      references: [vidRef(1, 12)]
+    }), catalog);
+    assert.deepEqual(grokExtend.extension, { sourceMode: 'full_video', includeSourceAudio: false });
+    assert.equal(grokExtend.providerParams.duration, 6);
+    assert.throws(() => validateGenerateRequest({
+      mode: 'video',
+      modelId: 'x-ai/grok-imagine-video',
+      prompt: 'Extend via params.duration bypass attempt',
+      ratio: '16:9',
+      res: '720p',
+      params: { task: 'extend', duration: 15 },
+      references: [vidRef(1, 6)]
+    }, catalog), /Invalid parameter value/);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'x-ai/grok-imagine-video',
+      ratio: '16:9',
+      res: '720p',
+      length: 6,
+      params: { task: 'extend' },
+      references: [vidRef(1, 20)]
+    }), catalog), /Source video too long/);
+
+    // Gemini Omni 1.2 Flash: extend defaults full_video, 3..10s continuation cap, combined <=30s cap, no audio_reference
+    const omniExtend = validateGenerateRequest(videoPayload({
+      modelId: 'google/gemini-omni-1.2-flash',
+      ratio: '16:9',
+      res: '720p',
+      length: 8,
+      params: { task: 'extend' },
+      references: [vidRef(1, 18)]
+    }), catalog);
+    assert.deepEqual(omniExtend.extension, { sourceMode: 'full_video', includeSourceAudio: false });
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'google/gemini-omni-1.2-flash',
+      ratio: '16:9',
+      res: '720p',
+      length: 12,
+      params: { task: 'extend' },
+      references: [vidRef(1, 10)]
+    }), catalog), /Invalid parameter value/);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'google/gemini-omni-1.2-flash',
+      ratio: '16:9',
+      res: '720p',
+      length: 10,
+      params: { task: 'extend' },
+      references: [vidRef(1, 24)]
+    }), catalog), /Combined video too long/);
+
+    // Veo 3.1 (OpenRouter) & Mischief 2: discrete durations, Veo image_reference requires 8s, Veo 3.1 Lite frame-only, disallow enum
+    assert.equal(validateGenerateRequest(videoPayload({ modelId: 'google/veo-3.1', ratio: '16:9', res: '4K', length: 6, params: { person_generation: 'disallow' } }), catalog).providerParams.person_generation, 'disallow');
+    assert.throws(() => validateGenerateRequest(videoPayload({ modelId: 'google/veo-3.1', ratio: '16:9', res: '720p', length: 5 }), catalog), /Invalid parameter value/);
+    assert.throws(() => validateGenerateRequest(videoPayload({ modelId: 'google/veo-3.1', ratio: '16:9', res: '720p', length: 6, references: [imgRef(1)] }), catalog), /Reference images require 8s duration/);
+    assert.doesNotThrow(() => validateGenerateRequest(videoPayload({ modelId: 'google/veo-3.1', ratio: '16:9', res: '720p', length: 8, references: [imgRef(1)] }), catalog));
+    assert.throws(() => validateGenerateRequest(videoPayload({ modelId: 'google/veo-3.1-lite', ratio: '16:9', res: '720p', length: 8, references: [imgRef(1)] }), catalog), /Unsupported reference intent/);
+    assert.throws(() => validateGenerateRequest(videoPayload({ modelId: 'tbc/mischief-2', ratio: '16:9', res: '768p', length: 8 }), catalog), /Invalid parameter value/);
+
+    // HeyGen Video: audioReferenceRequiresVisual, 9/3/3 per-type caps, 1080p/2K ratio rule, duration > 15s enhancement cap
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'heygen/heygen-video-1',
+      ratio: '16:9',
+      res: '768p',
+      length: 10,
+      references: [uploadedAudioRef(1)]
+    }), catalog), /Visual reference required/);
+    assert.doesNotThrow(() => validateGenerateRequest(videoPayload({
+      modelId: 'heygen/heygen-video-1',
+      ratio: '16:9',
+      res: '768p',
+      length: 10,
+      references: [imgRef(1), uploadedAudioRef(1)]
+    }), catalog));
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'heygen/heygen-video-1',
+      ratio: '16:9',
+      res: '768p',
+      length: 10,
+      references: Array.from({ length: 10 }, (_, idx) => imgRef(idx))
+    }), catalog), /Too many reference images/);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'heygen/heygen-video-1',
+      ratio: '1:1',
+      res: '2K',
+      length: 10
+    }), catalog), /Unsupported aspect ratio for resolution/);
+    assert.throws(() => validateGenerateRequest(videoPayload({
+      modelId: 'heygen/heygen-video-1',
+      ratio: '16:9',
+      res: '768p',
+      length: 20,
+      params: { prompt_enhancement: 'ultraquality' }
+    }), catalog), /Duration exceeds enhancement limit/);
   });
 
   it('runs a mocked image job through complete object metadata', async () => {
@@ -2055,7 +2334,14 @@ describe('generation routes', () => {
       assert.equal(oggJson.error, 'Invalid reference audio');
       assert.match(oggJson.details ?? '', /WAV or MP3/);
 
-      const unsupportedModelRes = await fetch(`${root}/api/references/upload?modelId=${encodeURIComponent('alibaba/wan-3.0')}`, {
+      const wanAudioRes = await fetch(`${root}/api/references/upload?modelId=${encodeURIComponent('alibaba/wan-3.0')}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/wav' },
+        body: Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ')
+      });
+      assert.equal(wanAudioRes.status, 201);
+
+      const unsupportedModelRes = await fetch(`${root}/api/references/upload?modelId=${encodeURIComponent('google/veo-3.1')}`, {
         method: 'POST',
         headers: { 'Content-Type': 'audio/wav' },
         body: Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ')
@@ -2295,6 +2581,37 @@ describe('generation routes', () => {
       assert.match(exhaustedStatus?.error ?? '', /128 MiB/);
       assert.equal(seenPreprocessCalls.length, preprocessBeforeExhausted, 'exhausted audio budget must fail before video preprocessing');
       headObjectSizeOverride = null;
+
+      // Non-Muse extend models: Grok defaults to full_video without ffmpeg preprocessing, HappyWan Prime defaults to tail_5s without injecting source audio
+      const preprocessBeforeGrok = seenPreprocessCalls.length;
+      const grokExtendStatus = await runAndWait(videoPayload({
+        modelId: 'x-ai/grok-imagine-video',
+        ratio: '16:9',
+        res: '720p',
+        length: 6,
+        prompt: 'Continue the chase around the corner.',
+        params: { task: 'extend' },
+        references: [{ id: 'vid-src', intent: 'source_video', media: { provider: 'byteplus-tos', key: sourceKey, contentType: 'video/mp4', size: 500, createdAt: new Date().toISOString() } }]
+      }));
+      assert.equal(grokExtendStatus?.status, 'complete');
+      assert.equal(seenPreprocessCalls.length, preprocessBeforeGrok, 'Grok full_video extend should presign source MP4 directly without preprocessing');
+      assert.deepEqual((seenAdapterRefs.at(-1) ?? []).map((r) => [r.intent, r.url]), [['source_video', `https://signed.example.test/${sourceKey}`]]);
+
+      const happyWanExtendStatus = await runAndWait(videoPayload({
+        modelId: 'alibaba/happywan-prime',
+        ratio: '16:9',
+        res: '1080p',
+        length: 6,
+        prompt: 'Extend Video 1 seamlessly.',
+        params: { task: 'extend' },
+        references: [{ id: 'vid-src', intent: 'source_video', media: { provider: 'byteplus-tos', key: sourceKey, contentType: 'video/mp4', size: 500, createdAt: new Date().toISOString() } }]
+      }));
+      assert.equal(happyWanExtendStatus?.status, 'complete');
+      assert.equal(seenPreprocessCalls.length, preprocessBeforeGrok + 1);
+      const hwRefs = seenAdapterRefs.at(-1) ?? [];
+      assert.equal(hwRefs.length, 1, 'HappyWan extend must not inject Muse @Audio1 source audio');
+      assert.equal(hwRefs[0].intent, 'source_video');
+      assert.match(hwRefs[0].url, /-ext_tail\.mp4$/);
 
       // Verify BytePlusTosStorageAdapter.headObject rejects missing Content-Length header
       const prevAk = process.env.BYTEPLUS_TOS_ACCESS_KEY_ID;

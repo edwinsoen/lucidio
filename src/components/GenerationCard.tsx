@@ -5,7 +5,7 @@ import type { ResolveMediaUrl } from '../app/useMediaUrls';
 import type { GalleryViewMode } from '../state/uiReducer';
 import { fmtDur, palStyle } from '../lib/data';
 import { generationFailureLabel, generationProgressLabel, generationStatusLabel, previewAssetRole } from '../lib/generationMedia';
-import { modelById, modelName } from '../lib/modelCatalog';
+import { activeTaskRule, modelById, modelName } from '../lib/modelCatalog';
 import { useRecoveringMediaUrl } from '../lib/useRecoveringMediaUrl';
 
 interface GenerationCardProps {
@@ -47,6 +47,9 @@ export function GenerationCard({
 }: GenerationCardProps) {
   const model = modelById(catalog, generation.modelId);
   const isVideo = generation.type === 'video';
+  const omitted = new Set(
+    isVideo ? activeTaskRule(model, { mode: generation.type, params: generation.params ?? {} })?.omitParameters : undefined
+  );
   const isList = viewMode !== 'grid';
   const hasThumbnail = viewMode !== 'compact-list';
   const pending = generation.status === 'queued' || generation.status === 'running' || generation.status === 'uploading';
@@ -114,7 +117,13 @@ export function GenerationCard({
         )}
         {isVideo && !hasStatusOverlay && !showThumbnailRetry && (
           <>
-            <span className="duration">{fmtDur(generation.length)}</span>
+            <span className="duration">
+              {generation.media?.durationSeconds && generation.media.durationSeconds > 0
+                ? fmtDur(generation.media.durationSeconds)
+                : !omitted.has('duration') && generation.length > 0
+                  ? fmtDur(generation.length)
+                  : 'Auto'}
+            </span>
             <i className="play" />
           </>
         )}
@@ -201,18 +210,18 @@ export function GenerationCard({
     <>
       <p>{generation.prompt}</p>
       <div className="meta">
-        <span>{model?.displayName ?? modelName(catalog, generation.modelId)} · {generation.res}</span>
+        <span>{model?.displayName ?? modelName(catalog, generation.modelId)}{omitted.has('resolution') ? '' : ` · ${generation.res}`}</span>
         {!isVideo && <b>{imageStatusLabel}</b>}
         {isVideo && (
           <b className="meta-icons">
             <span title={generation.camera ? 'Camera motion on' : 'Camera motion off'}>
               <Orbit size={13} className={generation.camera ? 'enabled' : 'disabled'} aria-label={generation.camera ? 'Camera motion on' : 'Camera motion off'} />
             </span>
-            {generation.audio ? (
+            {!omitted.has('generate_audio') && (generation.audio ? (
               <span title="Audio on"><Volume2 size={13} className="enabled" aria-label="Audio on" /></span>
             ) : (
               <span title="Audio off"><VolumeX size={13} className="disabled" aria-label="Audio off" /></span>
-            )}
+            ))}
           </b>
         )}
       </div>

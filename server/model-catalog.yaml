@@ -1,5 +1,5 @@
 provider: byteplus
-updated: '2026-11-14'
+updated: '2026-12-24'
 sourceDocs:
   - title: BytePlus ModelArk model list
     url: https://docs.byteplus.com/en/docs/ModelArk/1330310
@@ -30,13 +30,19 @@ sourceDocs:
     lastReviewed: '2026-07-24'
   - title: OpenRouter Video Generation API
     url: https://openrouter.ai/docs/api_reference/videos
-    lastReviewed: '2026-12-19'
+    lastReviewed: '2026-12-24'
+  - title: OpenRouter Video Models Discovery API
+    url: https://openrouter.ai/api/v1/videos/models
+    lastReviewed: '2026-12-24'
+  - title: OpenRouter Provider-Specific Video Options Cookbook
+    url: https://openrouter.ai/docs/cookbook/video-generation/provider-specific-video-options
+    lastReviewed: '2026-12-24'
 notes:
   - The base Seedream 5.0 ID seedream-5-0-260128 is excluded because it is no longer available in the target ModelArk model list as of 2026-10-04.
   - Older API-reference-only Seedream 3.0 and Seededit variants are intentionally excluded from this first catalog.
   - Gemini models carry provider gemini and use the catalog id directly as the API model name (no endpoint mapping). Nano Banana image and Omni Flash video use the Interactions API; Veo uses predictLongRunning + operation polling. Imagen (deprecated) and legacy gemini-2.5-flash-image are intentionally excluded.
   - Gemini video (Veo, Omni Flash) and OpenRouter video models return only an MP4; Lucidio extracts the first frame as the thumbnail server-side. Omni Flash is a public-preview model and its retrieval mechanics may change.
-  - OpenRouter video models carry provider openrouter, target the standardized /api/v1/videos endpoint, and use the catalog id directly as the API model slug (no endpoint mapping). Meta Muse Video 2 always renders synchronized audio (generate_audio is omitted from parameters because OpenRouter rejects generate_audio=false on always-audio models), accepts reference images, videos, and audio via input_references (supported_frame_images is empty), and supports task=extend with server-side 5s tail trimming / 720p 24fps normalization and optional source audio extraction. Alibaba Wan 3.0 supports either frame_images (first_frame/last_frame) or input_references (mutually exclusive), plus optional generate_audio and seed.
+  - OpenRouter video models carry provider openrouter, target the standardized /api/v1/videos endpoint, and use the catalog id directly as the API model slug (no endpoint mapping). Always-audio models (Muse Video 2, Gemini Omni 1.2 Flash, FLUX 3.1 Video, HeyGen Video, HappyHorse 1.1) omit generate_audio because OpenRouter rejects generate_audio=false on always-audio endpoints; silent models (MiniMax H3 Max, Runway Gen-4.5) omit generate_audio and set audio=false. Discrete duration enums (Veo 3.1 [4,6,8], Mischief 2 [5,10,15]), intelligent auto duration (-1 on Seedance 2.5/2.6), quality tiers (FLUX 3.1 Video), task-specific parameter rules (xAI Grok Imagine Video edit/extend), and provider.options passthrough keys (flat per provider slug, nested under parameters for google-vertex and contentModeration for runway) are driven directly from each model entry.
   - Dreamina Seedance 2.5 request parameter names/enums are carried over from the Seedance 2.0 schema (same task-based /api/v3/contents/generations/tasks endpoint) pending confirmation against BytePlus's API reference; capabilities (resolution, duration, aspect ratios, audio) are sourced from BytePlus's public console/marketing pages as of 2026-08-12.
   - Seedream 5.5, 5.0 Pro, and 5.0 Flash image-generation capabilities and sizes follow BytePlus's Dola Seedream tutorials reviewed on 2026-11-14. Layer decomposition is a separate API flow and is excluded from these single-output catalog entries. Seedream 5.5 and 5.0 Pro/Flash do not support sequential_image_generation; Seedream 5.5 additionally supports native RGBA background control (auto, transparent, opaque) requiring png output when transparent.
 models:
@@ -514,6 +520,7 @@ models:
         - text-to-video
         - image-to-video-first-frame
         - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
       resolutions: [720p, 1080p, 4k]
       frameRates: [24]
       durationSeconds: { minimum: 4, maximum: 8 }
@@ -540,6 +547,7 @@ models:
         - text-to-video
         - image-to-video-first-frame
         - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
       resolutions: [720p, 1080p]
       frameRates: [24]
       durationSeconds: { minimum: 4, maximum: 8 }
@@ -565,6 +573,7 @@ models:
       tasks:
         - text-to-video
         - image-to-video-first-frame
+        - multimodal-reference-to-video
       resolutions: [720p]
       frameRates: [24]
       durationSeconds: { minimum: 3, maximum: 10 }
@@ -602,6 +611,8 @@ models:
       videoFormat: mp4
       audio: true
       extensionInput:
+        defaultSourceMode: tail_5s
+        supportsSourceAudioExtraction: true
         defaultTailSeconds: 5
         minSeconds: 4
         maxSeconds: 30
@@ -622,6 +633,231 @@ models:
       - { name: duration, type: integer, required: false, minimum: 4, maximum: 30, default: 5 }
       - { name: task, type: string, required: false, enum: [generate, edit, extend], default: generate, notes: Use edit or extend with one source video reference. }
 
+  - id: bytedance/seedance-2.6
+    displayName: Seedance 2.6
+    provider: openrouter
+    family: seedance
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+        - video-reference
+        - audio-reference
+      resolutions: [720p, 1080p, 4K]
+      frameRates: [24]
+      durationSeconds: { minimum: 4, maximum: 30, intelligent: -1 }
+      aspectRatios: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9]
+      maxReferenceImages: 30
+      maxReferenceVideos: 10
+      maxReferenceAudios: 10
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [720p, 1080p, 4K], default: 1080p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 4, maximum: 30, supportsIntelligent: -1, default: 5 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 2147483647 }
+      - { name: omni_reference_task_type, type: string, required: false, enum: [auto, reference, edit, extend], default: auto, notes: 'Task hint for multimodal requests; edit/extend require a source video and adaptive ratio (edit also requires Auto duration).', passthrough: { providers: [seed, byteplus], key: omni_reference_task_type } }
+      - { name: watermark, type: boolean, required: false, default: false, passthrough: { providers: [seed, byteplus], key: watermark, sendDefault: true } }
+
+  - id: bytedance/seedance-2.6-flash
+    displayName: Seedance 2.6 Flash
+    provider: openrouter
+    family: seedance
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+        - video-reference
+        - audio-reference
+      resolutions: [720p, 1080p]
+      frameRates: [24]
+      durationSeconds: { minimum: 4, maximum: 30, intelligent: -1 }
+      aspectRatios: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9]
+      maxReferenceImages: 10
+      maxReferenceVideos: 5
+      maxReferenceAudios: 5
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [720p, 1080p], default: 720p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 4, maximum: 30, supportsIntelligent: -1, default: 5 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 2147483647 }
+      - { name: omni_reference_task_type, type: string, required: false, enum: [auto, reference, edit, extend], default: auto, notes: 'Task hint for multimodal requests; edit/extend require a source video and adaptive ratio (edit also requires Auto duration).', passthrough: { providers: [seed, byteplus], key: omni_reference_task_type } }
+      - { name: watermark, type: boolean, required: false, default: false, passthrough: { providers: [seed, byteplus], key: watermark, sendDefault: true } }
+
+  - id: bytedance/seedance-2.5
+    displayName: Seedance 2.5
+    provider: openrouter
+    family: seedance
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+        - video-reference
+        - audio-reference
+      resolutions: [480p, 720p, 1080p]
+      frameRates: [24]
+      durationSeconds: { minimum: 4, maximum: 30, intelligent: -1 }
+      aspectRatios: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9]
+      maxReferenceImages: 30
+      maxReferenceVideos: 10
+      maxReferenceAudios: 10
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [480p, 720p, 1080p], default: 720p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 4, maximum: 30, supportsIntelligent: -1, default: 5 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 2147483647 }
+      - { name: watermark, type: boolean, required: false, default: false, passthrough: { providers: [seed, byteplus], key: watermark, sendDefault: true } }
+
+  - id: bytedance/seedance-2.5-flash
+    displayName: Seedance 2.5 Flash
+    provider: openrouter
+    family: seedance
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+        - video-reference
+        - audio-reference
+      resolutions: [480p, 720p]
+      frameRates: [24]
+      durationSeconds: { minimum: 4, maximum: 30, intelligent: -1 }
+      aspectRatios: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9]
+      maxReferenceImages: 10
+      maxReferenceVideos: 5
+      maxReferenceAudios: 5
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [480p, 720p], default: 720p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 4, maximum: 30, supportsIntelligent: -1, default: 5 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 2147483647 }
+      - { name: watermark, type: boolean, required: false, default: false, passthrough: { providers: [seed, byteplus], key: watermark, sendDefault: true } }
+
+  - id: alibaba/happywan-prime
+    displayName: HappyWan Prime
+    provider: openrouter
+    family: happywan
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+        - video-reference
+        - video-modification
+        - video-extension
+        - audio-reference
+      resolutions: [480p, 720p, 1080p, 4K]
+      frameRates: [24]
+      durationSeconds: { minimum: 2, maximum: 45 }
+      aspectRatios: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9]
+      maxReferenceImages: 50
+      maxReferenceVideos: 10
+      maxReferenceAudios: 10
+      videoFormat: mp4
+      audio: true
+      extensionInput:
+        defaultSourceMode: tail_5s
+        defaultTailSeconds: 5
+        minSeconds: 2
+        maxSeconds: 45
+      taskRules:
+        edit:
+          omitParameters: [ratio, duration]
+          notes: Edit preserves source aspect ratio and clip length.
+        extend:
+          omitParameters: [ratio]
+          onlySourceVideoReferences: true
+          notes: Extend accepts only one source video reference and preserves source aspect ratio.
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [480p, 720p, 1080p, 4K], default: 1080p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 2, maximum: 45, default: 5 }
+      - { name: task, type: string, required: false, enum: [generate, edit, extend], default: generate }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 2147483647 }
+      - { name: dynamic_range, type: string, required: false, enum: [sdr, hdr], default: sdr, notes: HDR output is supported only at 4K resolution., passthrough: { providers: [alibaba], key: dynamic_range } }
+
+  - id: alibaba/happywan
+    displayName: HappyWan
+    provider: openrouter
+    family: happywan
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+        - video-reference
+        - video-modification
+        - video-extension
+        - audio-reference
+      resolutions: [480p, 720p, 1080p]
+      frameRates: [24]
+      durationSeconds: { minimum: 2, maximum: 45 }
+      aspectRatios: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9]
+      maxReferenceImages: 50
+      maxReferenceVideos: 10
+      maxReferenceAudios: 10
+      videoFormat: mp4
+      audio: true
+      extensionInput:
+        defaultSourceMode: tail_5s
+        defaultTailSeconds: 5
+        minSeconds: 2
+        maxSeconds: 45
+      taskRules:
+        edit:
+          omitParameters: [ratio, duration]
+          notes: Edit preserves source aspect ratio and clip length.
+        extend:
+          omitParameters: [ratio]
+          onlySourceVideoReferences: true
+          notes: Extend accepts only one source video reference and preserves source aspect ratio.
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [480p, 720p, 1080p], default: 1080p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 2, maximum: 45, default: 5 }
+      - { name: task, type: string, required: false, enum: [generate, edit, extend], default: generate }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 2147483647 }
+
   - id: alibaba/wan-3.0
     displayName: Wan 3.0
     provider: openrouter
@@ -635,11 +871,14 @@ models:
         - image-to-video-first-and-last-frames
         - multimodal-reference-to-video
         - video-reference
+        - audio-reference
       resolutions: [480p, 720p, 1080p]
       frameRates: [24]
       durationSeconds: { minimum: 2, maximum: 30 }
       aspectRatios: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9]
       maxReferenceImages: 10
+      maxReferenceVideos: 5
+      maxReferenceAudios: 5
       videoFormat: mp4
       audio: true
     parameters:
@@ -649,3 +888,477 @@ models:
       - { name: duration, type: integer, required: false, minimum: 2, maximum: 30, default: 5 }
       - { name: generate_audio, type: boolean, required: false, default: true }
       - { name: seed, type: integer, required: false, minimum: 0, maximum: 2147483647 }
+
+  - id: alibaba/wan-3.0-prime
+    displayName: Wan 3.0 Prime
+    provider: openrouter
+    family: wan
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+        - video-reference
+        - audio-reference
+      resolutions: [480p, 720p, 1080p]
+      frameRates: [24]
+      durationSeconds: { minimum: 2, maximum: 30 }
+      aspectRatios: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9]
+      maxReferenceImages: 10
+      maxReferenceVideos: 5
+      maxReferenceAudios: 5
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [480p, 720p, 1080p], default: 1080p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 4:3, 1:1, 3:4, 9:16, 21:9], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 2, maximum: 30, default: 5 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 2147483647 }
+
+  - id: google/gemini-omni-1.2-flash
+    displayName: Gemini Omni 1.2 Flash
+    provider: openrouter
+    family: gemini-omni
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+        - video-reference
+        - video-modification
+        - video-extension
+      resolutions: [360p, 720p, 1080p, 4K]
+      frameRates: [24]
+      durationSeconds: { minimum: 3, maximum: 15 }
+      aspectRatios: [16:9, 9:16]
+      maxReferenceImages: 6
+      maxReferenceVideos: 1
+      videoFormat: mp4
+      audio: true
+      extensionInput:
+        defaultSourceMode: full_video
+        defaultTailSeconds: 5
+        minSeconds: 3
+        maxSeconds: 27
+      taskRules:
+        edit:
+          maxSourceVideoSeconds: 15
+          notes: Edit accepts source clips up to 15s and requires an explicit output duration.
+        extend:
+          durationSeconds: { minimum: 3, maximum: 10, default: 5 }
+          notes: Appends a 3–10s continuation onto the source clip (up to 30s total) using the last 10s as context.
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [360p, 720p, 1080p, 4K], default: 720p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 9:16], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 3, maximum: 15, default: 5 }
+      - { name: task, type: string, required: false, enum: [generate, edit, extend], default: generate }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 2147483647 }
+
+  - id: minimax/hailuo-3
+    displayName: MiniMax H3
+    provider: openrouter
+    family: hailuo
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+        - video-reference
+        - audio-reference
+      resolutions: [2K]
+      frameRates: [24]
+      durationSeconds: { minimum: 5, maximum: 15 }
+      aspectRatios: [21:9, 16:9, 4:3, 1:1, 3:4, 9:16]
+      maxReferenceImages: 9
+      maxReferenceVideos: 3
+      maxReferenceAudios: 3
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [2K], default: 2K }
+      - { name: ratio, type: string, required: false, enum: [21:9, 16:9, 4:3, 1:1, 3:4, 9:16], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 5, maximum: 15, default: 5 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: aigc_watermark, type: boolean, required: false, default: false, notes: Stamp visible MiniMax AIGC watermark on output., passthrough: { providers: [minimax], key: aigc_watermark } }
+
+  - id: minimax/hailuo-3-max
+    displayName: MiniMax H3 Max
+    provider: openrouter
+    family: hailuo
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+      resolutions: [480p, 768p]
+      frameRates: [24]
+      durationSeconds: { minimum: 5, maximum: 15 }
+      aspectRatios: [21:9, 16:9, 4:3, 1:1, 3:4, 9:16]
+      videoFormat: mp4
+      audio: false
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [480p, 768p], default: 768p }
+      - { name: ratio, type: string, required: false, enum: [21:9, 16:9, 4:3, 1:1, 3:4, 9:16], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 5, maximum: 15, default: 5 }
+      - { name: aigc_watermark, type: boolean, required: false, default: false, notes: Stamp visible MiniMax AIGC watermark on output., passthrough: { providers: [minimax], key: aigc_watermark } }
+
+  - id: black-forest-labs/flux-3-1-video
+    displayName: FLUX 3.1 Video
+    provider: openrouter
+    family: flux-video
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - multimodal-reference-to-video
+        - video-reference
+        - audio-reference
+      resolutions: [720p, 1080p, 2K, 4K]
+      frameRates: [24]
+      durationSeconds: { minimum: 5, maximum: 20 }
+      aspectRatios: [21:9, 16:9, 4:3, 1:1, 3:4, 9:16, 2:1, 9:21]
+      maxReferenceImages: 8
+      maxReferenceVideos: 8
+      maxReferenceAudios: 8
+      maxTotalReferences: 8
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [720p, 1080p, 2K, 4K], default: 1080p }
+      - { name: ratio, type: string, required: false, enum: [21:9, 16:9, 4:3, 1:1, 3:4, 9:16, 2:1, 9:21], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 5, maximum: 20, default: 5 }
+      - { name: quality, type: string, required: false, enum: [low, high], default: high }
+
+  - id: black-forest-labs/flux-3-video
+    displayName: FLUX 3 Video
+    provider: openrouter
+    family: flux-video
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - video-reference
+      resolutions: [720p, 1080p, 2K, 4K]
+      frameRates: [24]
+      durationSeconds: { minimum: 5, maximum: 20 }
+      aspectRatios: [21:9, 16:9, 4:3, 1:1, 3:4, 9:16, 2:1, 9:21]
+      videoFormat: mp4
+      audio: true
+      draft: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [720p, 1080p, 2K, 4K], default: 1080p }
+      - { name: ratio, type: string, required: false, enum: [21:9, 16:9, 4:3, 1:1, 3:4, 9:16, 2:1, 9:21], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 5, maximum: 20, default: 5 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: draft, type: boolean, required: false, default: false, notes: Rapid draft preview mode (requires 720p resolution)., passthrough: { providers: [black-forest-labs], key: draft } }
+      - { name: safety_tolerance, type: integer, required: false, minimum: 0, maximum: 4, default: 2, notes: Moderation threshold from 0 (strictest) to 4 (most permissive)., passthrough: { providers: [black-forest-labs], key: safety_tolerance } }
+
+  - id: x-ai/grok-imagine-video-1.5
+    displayName: Grok Imagine Video 1.5
+    provider: openrouter
+    family: grok-imagine
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+      resolutions: [480p, 720p, 1080p]
+      frameRates: [24]
+      durationSeconds: { minimum: 1, maximum: 15 }
+      aspectRatios: [16:9, 9:16, 1:1, 4:3, 3:4, 3:2, 2:3, 21:9, 5:2]
+      maxReferenceImages: 7
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [480p, 720p, 1080p], default: 720p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 9:16, 1:1, 4:3, 3:4, 3:2, 2:3, 21:9, 5:2], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 1, maximum: 15, default: 5 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+
+  - id: x-ai/grok-imagine-video-1.5-lite
+    displayName: Grok Imagine Video 1.5 Lite
+    provider: openrouter
+    family: grok-imagine
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - multimodal-reference-to-video
+      resolutions: [480p, 720p, 1080p]
+      frameRates: [24]
+      durationSeconds: { minimum: 1, maximum: 15 }
+      aspectRatios: [16:9, 9:16, 1:1, 4:3, 3:4, 3:2, 2:3, 21:9, 5:2]
+      maxReferenceImages: 7
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [480p, 720p, 1080p], default: 720p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 9:16, 1:1, 4:3, 3:4, 3:2, 2:3, 21:9, 5:2], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 1, maximum: 15, default: 5 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+
+  - id: x-ai/grok-imagine-video
+    displayName: Grok Imagine Video
+    provider: openrouter
+    family: grok-imagine
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - multimodal-reference-to-video
+        - video-reference
+        - video-modification
+        - video-extension
+      resolutions: [480p, 720p]
+      frameRates: [24]
+      durationSeconds: { minimum: 1, maximum: 15 }
+      aspectRatios: [16:9, 9:16, 1:1, 4:3, 3:4, 3:2, 2:3, 21:9, 5:2]
+      maxReferenceImages: 7
+      maxReferenceVideos: 1
+      videoFormat: mp4
+      audio: true
+      extensionInput:
+        defaultSourceMode: full_video
+        defaultTailSeconds: 5
+        minSeconds: 2
+        maxSeconds: 15
+      taskRules:
+        edit:
+          omitParameters: [resolution, ratio, duration, generate_audio]
+          maxSourceVideoSeconds: 8.7
+          notes: Edit preserves the source clip length (max 8.7s), aspect ratio, and resolution (up to 720p).
+        extend:
+          omitParameters: [resolution, ratio, generate_audio]
+          durationSeconds: { minimum: 2, maximum: 10, default: 6 }
+          notes: Appends a 2–10s segment (default 6s) onto a 2–15s source clip, preserving aspect ratio and resolution (up to 720p).
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [480p, 720p], default: 720p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 9:16, 1:1, 4:3, 3:4, 3:2, 2:3, 21:9, 5:2], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 1, maximum: 15, default: 5 }
+      - { name: task, type: string, required: false, enum: [generate, edit, extend], default: generate }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+
+  - id: heygen/heygen-video-1
+    displayName: HeyGen Video
+    provider: openrouter
+    family: heygen
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - multimodal-reference-to-video
+        - video-reference
+        - audio-reference
+      resolutions: [480p, 768p, 1080p, 2K]
+      frameRates: [24]
+      durationSeconds: { minimum: 5, maximum: 30 }
+      aspectRatios: [21:9, 16:9, 4:3, 1:1, 3:4, 9:16]
+      maxReferenceImages: 9
+      maxReferenceVideos: 3
+      maxReferenceAudios: 3
+      audioReferenceRequiresVisual: true
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [480p, 768p, 1080p, 2K], default: 768p }
+      - { name: ratio, type: string, required: false, enum: [21:9, 16:9, 4:3, 1:1, 3:4, 9:16], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 5, maximum: 30, default: 5 }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 4294967295 }
+      - { name: prompt_enhancement, type: string, required: false, enum: [turbo, quality, ultraquality, disabled], default: quality, notes: 'Speed vs quality; ultraquality and disabled cap duration at 15s.', passthrough: { providers: [heygen], key: prompt_enhancement } }
+
+  - id: google/veo-3.1
+    displayName: Veo 3.1 (OpenRouter)
+    provider: openrouter
+    family: veo
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+      resolutions: [720p, 1080p, 4K]
+      frameRates: [24]
+      durationSeconds: { minimum: 4, maximum: 8, values: [4, 6, 8] }
+      aspectRatios: [16:9, 9:16]
+      maxReferenceImages: 3
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [720p, 1080p, 4K], default: 720p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 9:16], default: 16:9 }
+      - { name: duration, type: integer, required: false, enum: [4, 6, 8], minimum: 4, maximum: 8, default: 8 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 4294967295 }
+      - { name: negative_prompt, type: string, required: false, maxLength: 2048, passthrough: { providers: [google-vertex], nestedKey: parameters, key: negativePrompt } }
+      - { name: enhance_prompt, type: boolean, required: false, default: true, notes: Vertex AI prompt rewriter (default on; disable for closer seed repeatability)., passthrough: { providers: [google-vertex], nestedKey: parameters, key: enhancePrompt } }
+      - { name: person_generation, type: string, required: false, enum: [default, allow_adult, allow_all, disallow], default: default, notes: Leave on default to use Vertex AI's mode-specific policy., passthrough: { providers: [google-vertex], nestedKey: parameters, key: personGeneration } }
+
+  - id: google/veo-3.1-fast
+    displayName: Veo 3.1 Fast (OpenRouter)
+    provider: openrouter
+    family: veo
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+      resolutions: [720p, 1080p, 4K]
+      frameRates: [24]
+      durationSeconds: { minimum: 4, maximum: 8, values: [4, 6, 8] }
+      aspectRatios: [16:9, 9:16]
+      maxReferenceImages: 3
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [720p, 1080p, 4K], default: 720p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 9:16], default: 16:9 }
+      - { name: duration, type: integer, required: false, enum: [4, 6, 8], minimum: 4, maximum: 8, default: 8 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 4294967295 }
+      - { name: negative_prompt, type: string, required: false, maxLength: 2048, passthrough: { providers: [google-vertex], nestedKey: parameters, key: negativePrompt } }
+      - { name: enhance_prompt, type: boolean, required: false, default: true, notes: Vertex AI prompt rewriter (default on; disable for closer seed repeatability)., passthrough: { providers: [google-vertex], nestedKey: parameters, key: enhancePrompt } }
+      - { name: person_generation, type: string, required: false, enum: [default, allow_adult, allow_all, disallow], default: default, notes: Leave on default to use Vertex AI's mode-specific policy., passthrough: { providers: [google-vertex], nestedKey: parameters, key: personGeneration } }
+
+  - id: google/veo-3.1-lite
+    displayName: Veo 3.1 Lite (OpenRouter)
+    provider: openrouter
+    family: veo
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+      resolutions: [720p, 1080p]
+      frameRates: [24]
+      durationSeconds: { minimum: 4, maximum: 8, values: [4, 6, 8] }
+      aspectRatios: [16:9, 9:16]
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [720p, 1080p], default: 720p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 9:16], default: 16:9 }
+      - { name: duration, type: integer, required: false, enum: [4, 6, 8], minimum: 4, maximum: 8, default: 8 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 4294967295 }
+      - { name: negative_prompt, type: string, required: false, maxLength: 2048, passthrough: { providers: [google-vertex], nestedKey: parameters, key: negativePrompt } }
+      - { name: enhance_prompt, type: boolean, required: false, default: true, notes: Vertex AI prompt rewriter (default on; disable for closer seed repeatability)., passthrough: { providers: [google-vertex], nestedKey: parameters, key: enhancePrompt } }
+      - { name: person_generation, type: string, required: false, enum: [default, allow_adult, allow_all, disallow], default: default, notes: Leave on default to use Vertex AI's mode-specific policy., passthrough: { providers: [google-vertex], nestedKey: parameters, key: personGeneration } }
+
+  - id: alibaba/happyhorse-1.1
+    displayName: HappyHorse 1.1
+    provider: openrouter
+    family: happyhorse
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - multimodal-reference-to-video
+      resolutions: [720p, 1080p]
+      frameRates: [24]
+      durationSeconds: { minimum: 3, maximum: 15 }
+      aspectRatios: [16:9, 9:16, 1:1, 4:3, 3:4, 21:9, 9:21]
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [720p, 1080p], default: 1080p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 9:16, 1:1, 4:3, 3:4, 21:9, 9:21], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 3, maximum: 15, default: 5 }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 2147483647 }
+
+  - id: tbc/mischief-2
+    displayName: Mischief 2
+    provider: openrouter
+    family: mischief
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+        - image-to-video-first-and-last-frames
+        - multimodal-reference-to-video
+      resolutions: [768p]
+      frameRates: [24]
+      durationSeconds: { minimum: 5, maximum: 15, values: [5, 10, 15] }
+      aspectRatios: [16:9, 9:16]
+      videoFormat: mp4
+      audio: true
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [768p], default: 768p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 9:16], default: 16:9 }
+      - { name: duration, type: integer, required: false, enum: [5, 10, 15], minimum: 5, maximum: 15, default: 5 }
+      - { name: generate_audio, type: boolean, required: false, default: true }
+
+  - id: runway/gen-4.5
+    displayName: Runway Gen-4.5
+    provider: openrouter
+    family: runway
+    modality: video
+    endpoint: /api/v1/videos
+    capabilities:
+      tasks:
+        - text-to-video
+        - image-to-video-first-frame
+      resolutions: [720p]
+      frameRates: [24]
+      durationSeconds: { minimum: 2, maximum: 10 }
+      aspectRatios: [16:9, 9:16]
+      videoFormat: mp4
+      audio: false
+    parameters:
+      - { name: prompt, type: string, required: true }
+      - { name: resolution, type: string, required: false, enum: [720p], default: 720p }
+      - { name: ratio, type: string, required: false, enum: [16:9, 9:16], default: 16:9 }
+      - { name: duration, type: integer, required: false, minimum: 2, maximum: 10, default: 5 }
+      - { name: seed, type: integer, required: false, minimum: 0, maximum: 4294967295 }
+      - { name: public_figure_threshold, type: string, required: false, enum: [auto, low], default: auto, notes: Set low to relax Runway public-figure moderation filtering., passthrough: { providers: [runway], nestedKey: contentModeration, key: publicFigureThreshold } }

@@ -18,6 +18,13 @@ export interface SourceDoc {
   lastReviewed: string;
 }
 
+export interface ParameterPassthroughSpec {
+  providers: string[];
+  key: string;
+  nestedKey?: string;
+  sendDefault?: boolean;
+}
+
 export interface ParameterDescriptor {
   name: string;
   type: string;
@@ -32,9 +39,12 @@ export interface ParameterDescriptor {
   supportsIntelligent?: number;
   stepRule?: string;
   notes?: string;
+  passthrough?: ParameterPassthroughSpec;
 }
 
 export interface VideoExtensionInputSpec {
+  defaultSourceMode?: 'tail_5s' | 'full_video';
+  supportsSourceAudioExtraction?: boolean;
   defaultTailSeconds?: number;
   minSeconds?: number;
   maxSeconds?: number;
@@ -44,12 +54,27 @@ export interface VideoExtensionInputSpec {
   exactResolutionByRatio?: Record<string, string>;
 }
 
+export interface DurationCapability {
+  minimum: number;
+  maximum: number;
+  values?: number[];
+  intelligent?: number;
+}
+
+export interface TaskRule {
+  omitParameters?: string[];
+  durationSeconds?: { minimum: number; maximum: number; default?: number };
+  maxSourceVideoSeconds?: number;
+  onlySourceVideoReferences?: boolean;
+  notes?: string;
+}
+
 export interface ModelCapabilities {
   tasks: string[];
   resolutions?: string[];
   aspectRatios?: string[];
   frameRates?: number[];
-  durationSeconds?: { minimum: number; maximum: number; intelligent?: number };
+  durationSeconds?: DurationCapability;
   referenceIntents?: Array<'image_reference' | 'first_frame' | 'last_frame' | 'source_video' | 'audio_reference' | 'sample_task'>;
   outputFormats?: string[];
   responseFormats?: string[];
@@ -57,11 +82,14 @@ export interface ModelCapabilities {
   maxReferenceImages?: number;
   maxReferenceVideos?: number;
   maxReferenceAudios?: number;
+  maxTotalReferences?: number;
+  audioReferenceRequiresVisual?: boolean;
   maxOutputImages?: number;
   audio?: boolean;
   draft?: boolean;
   serviceTiers?: string[];
   extensionInput?: VideoExtensionInputSpec;
+  taskRules?: Record<string, TaskRule>;
 }
 
 export type ModelProvider = 'byteplus' | 'gemini' | 'openrouter';
@@ -178,6 +206,7 @@ function validateCapabilities(value: Record<string, unknown>, label: string): Mo
   if (tasks.length === 0) throw new CatalogError('Invalid model catalog', `${label}.tasks must contain at least one task`);
   const durationValue = value.durationSeconds === undefined ? undefined : validateDuration(requiredRecord(value, `${label}.durationSeconds`), `${label}.durationSeconds`);
   const extensionInput = value.extensionInput === undefined ? undefined : validateExtensionInput(requiredRecord(value, `${label}.extensionInput`), `${label}.extensionInput`);
+  const taskRules = value.taskRules === undefined ? undefined : validateTaskRules(requiredRecord(value, `${label}.taskRules`), `${label}.taskRules`);
   return stripUndefined({
     tasks,
     resolutions: optionalStringArray(value, 'resolutions'),
@@ -190,15 +219,22 @@ function validateCapabilities(value: Record<string, unknown>, label: string): Mo
     maxReferenceImages: optionalNumber(value, 'maxReferenceImages'),
     maxReferenceVideos: optionalNumber(value, 'maxReferenceVideos'),
     maxReferenceAudios: optionalNumber(value, 'maxReferenceAudios'),
+    maxTotalReferences: optionalNumber(value, 'maxTotalReferences'),
+    audioReferenceRequiresVisual: optionalBoolean(value, 'audioReferenceRequiresVisual'),
     maxOutputImages: optionalNumber(value, 'maxOutputImages'),
     audio: optionalBoolean(value, 'audio'),
     draft: optionalBoolean(value, 'draft'),
     serviceTiers: optionalStringArray(value, 'serviceTiers'),
-    extensionInput
+    extensionInput,
+    taskRules
   });
 }
 
 function validateExtensionInput(value: Record<string, unknown>, label: string): VideoExtensionInputSpec {
+  const defaultSourceMode = optionalString(value, 'defaultSourceMode');
+  if (defaultSourceMode !== undefined && defaultSourceMode !== 'tail_5s' && defaultSourceMode !== 'full_video') {
+    throw new CatalogError('Invalid model catalog', `${label}.defaultSourceMode must be tail_5s or full_video`);
+  }
   const exactResRaw = value.exactResolutionByRatio;
   let exactResolutionByRatio: Record<string, string> | undefined;
   if (exactResRaw !== undefined) {
@@ -216,6 +252,8 @@ function validateExtensionInput(value: Record<string, unknown>, label: string): 
     throw new CatalogError('Invalid model catalog', `${label}.frameGroupSize must be a positive integer`);
   }
   return stripUndefined({
+    defaultSourceMode: defaultSourceMode as VideoExtensionInputSpec['defaultSourceMode'],
+    supportsSourceAudioExtraction: optionalBoolean(value, 'supportsSourceAudioExtraction'),
     defaultTailSeconds: optionalNumber(value, 'defaultTailSeconds'),
     minSeconds: optionalNumber(value, 'minSeconds'),
     maxSeconds: optionalNumber(value, 'maxSeconds'),
@@ -226,16 +264,63 @@ function validateExtensionInput(value: Record<string, unknown>, label: string): 
   });
 }
 
-function validateDuration(value: Record<string, unknown>, label: string): { minimum: number; maximum: number; intelligent?: number } {
+function validateDuration(value: Record<string, unknown>, label: string): DurationCapability {
+  const minimum = requiredNumber(value, `${label}.minimum`);
+  const maximum = requiredNumber(value, `${label}.maximum`);
+  const values = optionalNumberArray(value, 'values');
+  if (values !== undefined) {
+    if (values.length === 0) throw new CatalogError('Invalid model catalog', `${label}.values must not be empty`);
+    for (const item of values) {
+      if (item < minimum || item > maximum) {
+        throw new CatalogError('Invalid model catalog', `${label}.values entry ${item} must be within [${minimum}, ${maximum}]`);
+      }
+    }
+  }
   return stripUndefined({
-    minimum: requiredNumber(value, `${label}.minimum`),
-    maximum: requiredNumber(value, `${label}.maximum`),
+    minimum,
+    maximum,
+    values,
     intelligent: optionalNumber(value, 'intelligent')
+  });
+}
+
+function validateTaskRules(value: Record<string, unknown>, label: string): Record<string, TaskRule> {
+  const rules: Record<string, TaskRule> = {};
+  for (const [taskName, rawRule] of Object.entries(value)) {
+    const rule = asRecord(rawRule, `${label}.${taskName}`);
+    const rawDuration = rule.durationSeconds === undefined ? undefined : asRecord(rule.durationSeconds, `${label}.${taskName}.durationSeconds`);
+    const durationSeconds = rawDuration
+      ? stripUndefined({
+        minimum: requiredNumber(rawDuration, `${label}.${taskName}.durationSeconds.minimum`),
+        maximum: requiredNumber(rawDuration, `${label}.${taskName}.durationSeconds.maximum`),
+        default: optionalNumber(rawDuration, 'default')
+      })
+      : undefined;
+    rules[taskName] = stripUndefined({
+      omitParameters: optionalStringArray(rule, 'omitParameters'),
+      durationSeconds,
+      maxSourceVideoSeconds: optionalNumber(rule, 'maxSourceVideoSeconds'),
+      onlySourceVideoReferences: optionalBoolean(rule, 'onlySourceVideoReferences'),
+      notes: optionalString(rule, 'notes')
+    });
+  }
+  return rules;
+}
+
+function validatePassthrough(value: Record<string, unknown>, label: string): ParameterPassthroughSpec {
+  const providers = requiredStringArray(value, `${label}.providers`);
+  if (providers.length === 0) throw new CatalogError('Invalid model catalog', `${label}.providers must contain at least one provider slug`);
+  return stripUndefined({
+    providers,
+    key: requiredString(value, `${label}.key`),
+    nestedKey: optionalString(value, 'nestedKey'),
+    sendDefault: optionalBoolean(value, 'sendDefault')
   });
 }
 
 function validateParameter(value: unknown, label: string): ParameterDescriptor {
   const param = asRecord(value, label);
+  const passthrough = param.passthrough === undefined ? undefined : validatePassthrough(requiredRecord(param, `${label}.passthrough`), `${label}.passthrough`);
   return stripUndefined({
     name: requiredString(param, `${label}.name`),
     type: requiredString(param, `${label}.type`),
@@ -249,7 +334,8 @@ function validateParameter(value: unknown, label: string): ParameterDescriptor {
     maxRecommendedWords: optionalNumber(param, 'maxRecommendedWords'),
     supportsIntelligent: optionalNumber(param, 'supportsIntelligent'),
     stepRule: optionalString(param, 'stepRule'),
-    notes: optionalString(param, 'notes')
+    notes: optionalString(param, 'notes'),
+    passthrough
   });
 }
 

@@ -4,9 +4,12 @@ import type { Generation, GenerationControls, ModelCatalog, ModelCatalogEntry } 
 import { fmtDur } from './data';
 import { isAudioAsset, normalizeAudioMimeType } from './generationMedia';
 import {
+  activeTaskRule,
   advancedParameters,
+  effectiveDurationSpec,
   effectiveIncludeSourceAudio,
   normalizeControls,
+  parameter,
   supportsAudio,
   supportsAudioReference,
   supportsAudioToggle,
@@ -83,7 +86,8 @@ const museModel: ModelCatalogEntry = {
     maxReferenceVideos: 5,
     maxReferenceAudios: 5,
     referenceIntents: ['image_reference', 'source_video', 'audio_reference'],
-    audio: true
+    audio: true,
+    extensionInput: { defaultSourceMode: 'tail_5s', supportsSourceAudioExtraction: true, defaultTailSeconds: 5, minSeconds: 4, maxSeconds: 30 }
   },
   parameters: [
     { name: 'prompt', type: 'string', required: true },
@@ -260,5 +264,161 @@ describe('referenceIntents', () => {
     assert.equal(normalizeAudioMimeType('audio/mp3'), 'audio/mpeg');
     assert.equal(normalizeAudioMimeType('audio/ogg'), null);
     assert.equal(isAudioAsset({ ...imageGeneration.media!, kind: undefined, contentType: 'audio/vnd.wave; charset=binary' }), true);
+  });
+
+  it('normalizes discrete durations, Seedance Auto/edit, HDR/4K, FLUX quality/draft, HeyGen couplings, NaN fallback, and extend model switching', () => {
+    const makeOpenRouterModel = (
+      id: string,
+      capabilities: Partial<ModelCatalogEntry['capabilities']>,
+      parameters: ModelCatalogEntry['parameters']
+    ): ModelCatalogEntry => ({
+      id,
+      displayName: id,
+      provider: 'openrouter',
+      family: id.split('/')[0],
+      modality: 'video',
+      endpoint: '/api/v1/videos',
+      capabilities: { tasks: ['text-to-video'], resolutions: ['720p', '1080p'], aspectRatios: ['16:9'], frameRates: [24], audio: true, ...capabilities },
+      parameters: [{ name: 'prompt', type: 'string', required: true }, ...parameters]
+    });
+
+    const veoOr = makeOpenRouterModel('google/veo-3.1', { resolutions: ['720p', '1080p', '4K'], aspectRatios: ['16:9', '9:16'], durationSeconds: { minimum: 4, maximum: 8, values: [4, 6, 8] } }, [
+      { name: 'resolution', type: 'string', enum: ['720p', '1080p', '4K'], default: '720p' },
+      { name: 'duration', type: 'integer', enum: [4, 6, 8], minimum: 4, maximum: 8, default: 8 },
+      { name: 'generate_audio', type: 'boolean', default: true }
+    ]);
+    const seedance26 = makeOpenRouterModel('bytedance/seedance-2.6', { resolutions: ['720p', '1080p', '4K'], durationSeconds: { minimum: 4, maximum: 30, intelligent: -1 } }, [
+      { name: 'resolution', type: 'string', enum: ['720p', '1080p', '4K'], default: '1080p' },
+      { name: 'duration', type: 'integer', minimum: 4, maximum: 30, supportsIntelligent: -1, default: 5 },
+      { name: 'generate_audio', type: 'boolean', default: true },
+      { name: 'omni_reference_task_type', type: 'string', enum: ['auto', 'reference', 'edit', 'extend'], default: 'auto' }
+    ]);
+    const happyWanPrime = makeOpenRouterModel('alibaba/happywan-prime', {
+      tasks: ['text-to-video', 'video-extension', 'audio-reference'],
+      resolutions: ['480p', '720p', '1080p', '4K'],
+      durationSeconds: { minimum: 2, maximum: 45 },
+      extensionInput: { defaultSourceMode: 'tail_5s', defaultTailSeconds: 5, minSeconds: 2, maxSeconds: 45 }
+    }, [
+      { name: 'resolution', type: 'string', enum: ['480p', '720p', '1080p', '4K'], default: '1080p' },
+      { name: 'duration', type: 'integer', minimum: 2, maximum: 45, default: 5 },
+      { name: 'task', type: 'string', enum: ['generate', 'edit', 'extend'], default: 'generate' },
+      { name: 'dynamic_range', type: 'string', enum: ['sdr', 'hdr'], default: 'sdr' }
+    ]);
+    const flux31 = makeOpenRouterModel('black-forest-labs/flux-3-1-video', { resolutions: ['720p', '1080p', '2K', '4K'], aspectRatios: ['16:9', '2:1'], durationSeconds: { minimum: 5, maximum: 20 }, maxTotalReferences: 8 }, [
+      { name: 'resolution', type: 'string', enum: ['720p', '1080p', '2K', '4K'], default: '1080p' },
+      { name: 'duration', type: 'integer', minimum: 5, maximum: 20, default: 5 },
+      { name: 'quality', type: 'string', enum: ['low', 'high'], default: 'high' }
+    ]);
+    const flux3 = makeOpenRouterModel('black-forest-labs/flux-3-video', { resolutions: ['720p', '1080p', '2K', '4K'], durationSeconds: { minimum: 5, maximum: 20 }, draft: true }, [
+      { name: 'resolution', type: 'string', enum: ['720p', '1080p', '2K', '4K'], default: '1080p' },
+      { name: 'duration', type: 'integer', minimum: 5, maximum: 20, default: 5 },
+      { name: 'draft', type: 'boolean', default: false },
+      { name: 'safety_tolerance', type: 'integer', minimum: 0, maximum: 4, default: 2 }
+    ]);
+    const grokV1 = makeOpenRouterModel('x-ai/grok-imagine-video', {
+      tasks: ['text-to-video', 'video-modification', 'video-extension'],
+      resolutions: ['480p', '720p'],
+      durationSeconds: { minimum: 1, maximum: 15 },
+      extensionInput: { defaultSourceMode: 'full_video', defaultTailSeconds: 5, minSeconds: 2, maxSeconds: 15 },
+      taskRules: {
+        edit: { omitParameters: ['resolution', 'ratio', 'duration', 'generate_audio'] },
+        extend: { omitParameters: ['resolution', 'ratio', 'generate_audio'], durationSeconds: { minimum: 2, maximum: 10, default: 6 } }
+      }
+    }, [
+      { name: 'resolution', type: 'string', enum: ['480p', '720p'], default: '720p' },
+      { name: 'duration', type: 'integer', minimum: 1, maximum: 15, default: 5 },
+      { name: 'task', type: 'string', enum: ['generate', 'edit', 'extend'], default: 'generate' },
+      { name: 'generate_audio', type: 'boolean', default: true }
+    ]);
+    const heygen = makeOpenRouterModel('heygen/heygen-video-1', {
+      resolutions: ['480p', '768p', '1080p', '2K'],
+      aspectRatios: ['21:9', '16:9', '1:1', '9:16'],
+      durationSeconds: { minimum: 5, maximum: 30 }
+    }, [
+      { name: 'resolution', type: 'string', enum: ['480p', '768p', '1080p', '2K'], default: '768p' },
+      { name: 'duration', type: 'integer', minimum: 5, maximum: 30, default: 5 },
+      { name: 'prompt_enhancement', type: 'string', enum: ['turbo', 'quality', 'ultraquality', 'disabled'], default: 'quality' }
+    ]);
+
+    const frontierCatalog: ModelCatalog = {
+      provider: 'byteplus',
+      updated: '2026-12-24',
+      sourceDocs: [],
+      models: [museModel, veoOr, seedance26, happyWanPrime, flux31, flux3, grokV1, heygen]
+    };
+    const baseCtl: GenerationControls = {
+      mode: 'video', modelId: seedance26.id, prompt: 'test', ratio: '16:9', res: '1080p', length: -1, fps: 24, camera: false, audio: true, guidance: 7, seed: '', params: {}
+    };
+
+    // Seedance Auto (-1) + edit locks -1; Veo discrete durations snap cleanly
+    assert.equal(normalizeControls(frontierCatalog, baseCtl).length, -1);
+    assert.equal(normalizeControls(frontierCatalog, { ...baseCtl, length: 8 }, { params: { omni_reference_task_type: 'edit' } }).length, -1);
+    const veoCtl = normalizeControls(frontierCatalog, baseCtl, { modelId: veoOr.id });
+    assert.equal(veoCtl.length, 8);
+    assert.equal(normalizeControls(frontierCatalog, veoCtl, { length: 5 }).length, 4);
+    assert.equal(normalizeControls(frontierCatalog, veoCtl, { length: 6 }).length, 6);
+
+    // HappyWan Prime HDR <-> 4K coupling
+    const hwHdr = normalizeControls(frontierCatalog, baseCtl, { modelId: happyWanPrime.id, params: { dynamic_range: 'hdr' } });
+    assert.equal(hwHdr.res, '4K');
+    assert.equal(normalizeControls(frontierCatalog, hwHdr, { res: '1080p' }).params.dynamic_range, 'sdr');
+
+    // FLUX 3.1 promoted quality & always-on audio; FLUX 3 draft <-> 720p & NaN fallback
+    assert.equal(parameter(flux31, 'quality')?.name, 'quality');
+    assert.equal(advancedParameters(flux31).some((p) => p.name === 'quality'), false);
+    const flux31Ctl = normalizeControls(frontierCatalog, baseCtl, { modelId: flux31.id, audio: false });
+    assert.equal(flux31Ctl.audio, true);
+    assert.equal(flux31Ctl.params.quality, 'high');
+    const flux3Draft = normalizeControls(frontierCatalog, baseCtl, { modelId: flux3.id, params: { draft: true, safety_tolerance: Number.NaN } });
+    assert.equal(flux3Draft.res, '720p');
+    assert.equal(flux3Draft.params.safety_tolerance, 2);
+    assert.equal(normalizeControls(frontierCatalog, flux3Draft, { res: '2K' }).params.draft, false);
+
+    // HeyGen 1080p/2K ratio coupling & duration > 15s vs prompt_enhancement coupling
+    const hgStart = normalizeControls(frontierCatalog, baseCtl, { modelId: heygen.id, res: '768p', ratio: '1:1', length: 20 });
+    const hg2k = normalizeControls(frontierCatalog, hgStart, { res: '2K' });
+    assert.equal(hg2k.ratio, '16:9');
+    assert.equal(normalizeControls(frontierCatalog, hg2k, { ratio: '21:9' }).res, '768p');
+    assert.equal(normalizeControls(frontierCatalog, hgStart, { params: { prompt_enhancement: 'ultraquality' } }).length, 15);
+    assert.equal(normalizeControls(frontierCatalog, { ...hgStart, length: 10, params: { prompt_enhancement: 'disabled' } }, { length: 25 }).params.prompt_enhancement, 'quality');
+
+    // Grok taskRules & switching across extendable models resets extension defaults cleanly
+    const museExt = normalizeControls(frontierCatalog, baseCtl, { modelId: museModel.id, length: 12, params: { task: 'extend' } });
+    assert.deepEqual(museExt.extension, { sourceMode: 'tail_5s', includeSourceAudio: true });
+    const grokExt = normalizeControls(frontierCatalog, museExt, { modelId: grokV1.id, params: { task: 'extend' } });
+    assert.deepEqual(grokExt.extension, { sourceMode: 'full_video', includeSourceAudio: false });
+    assert.equal(grokExt.length, 6);
+    assert.deepEqual(effectiveDurationSpec(grokV1, grokExt), { minimum: 2, maximum: 10 });
+    assert.equal(activeTaskRule(grokV1, grokExt)?.omitParameters?.includes('resolution'), true);
+    const grokEdit = normalizeControls(frontierCatalog, grokExt, { params: { task: 'edit' } });
+    assert.equal(effectiveDurationSpec(grokV1, grokEdit), undefined);
+    const hwExt = normalizeControls(frontierCatalog, museExt, { modelId: happyWanPrime.id, params: { task: 'extend' } });
+    assert.deepEqual(hwExt.extension, { sourceMode: 'tail_5s', includeSourceAudio: false });
+  });
+
+  it('validates maxTotalReferences, audioReferenceRequiresVisual, onlySourceVideoReferences, and omniReferenceTaskType', () => {
+    assert.match(
+      validateVideoReferenceCombination(
+        ['image_reference', 'image_reference', 'image_reference', 'image_reference', 'source_video', 'source_video', 'audio_reference', 'audio_reference', 'audio_reference'],
+        { maxTotalReferences: 8, modelName: 'FLUX 3.1 Video' }
+      ) ?? '',
+      /at most 8 reference\(s\) in total/
+    );
+    assert.match(
+      validateVideoReferenceCombination(['audio_reference'], { audioReferenceRequiresVisual: true, modelName: 'HeyGen Video' }) ?? '',
+      /requires at least one Image or Source video/
+    );
+    assert.equal(
+      validateVideoReferenceCombination(['image_reference', 'audio_reference'], { audioReferenceRequiresVisual: true, modelName: 'HeyGen Video' }),
+      null
+    );
+    assert.match(
+      validateVideoReferenceCombination(['source_video', 'image_reference'], { task: 'extend', onlySourceVideoReferences: true, modelName: 'HappyWan Prime' }) ?? '',
+      /accepts only a single Source video reference/
+    );
+    assert.match(
+      validateVideoReferenceCombination(['image_reference'], { omniReferenceTaskType: 'edit' }) ?? '',
+      /Reference task "edit" requires at least one Source video/
+    );
   });
 });
