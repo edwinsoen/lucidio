@@ -6,10 +6,14 @@ import type { AuthState } from '../app/useAuth';
 import { mediaUrlFromCache, type MediaUrlCache, type ResolveMediaUrl } from '../app/useMediaUrls';
 import { fmtDur, palStyle } from '../lib/data';
 import {
+  activeTaskForControls,
+  activeTaskRule,
   advancedParameters,
+  effectiveDurationSpec,
   effectiveIncludeSourceAudio,
   modeLabel,
   modelsForMode,
+  parameter,
   supportsAudio,
   supportsAudioReference,
   supportsAudioToggle,
@@ -59,26 +63,39 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
   const modelOptions = modelsForMode(catalog, controls.mode);
   const isVideo = controls.mode === 'video';
   const taskParam = isVideo ? taskParameter(currentModel) : null;
-  const activeTask = taskParam ? String(controls.params.task ?? taskParam.default ?? taskParam.enum?.[0] ?? 'generate') : undefined;
+  const activeTask = activeTaskForControls(currentModel, controls);
+  const taskRule = isVideo ? activeTaskRule(currentModel, controls) : null;
+  const omittedParams = new Set(taskRule?.omitParameters);
+  const omniTask = isVideo ? controls.params.omni_reference_task_type : undefined;
+  const qualityParam = isVideo ? parameter(currentModel, 'quality') : null;
+  const activeQuality = qualityParam ? String(controls.params.quality ?? qualityParam.default ?? qualityParam.enum?.[0] ?? '') : undefined;
   const canExtend = supportsVideoExtension(currentModel);
   const isExtendTask = isVideo && canExtend && activeTask === 'extend';
   const extSpec = currentModel?.capabilities.extensionInput;
+  const extDefaultSourceMode = extSpec?.defaultSourceMode ?? 'tail_5s';
+  const extSupportsSourceAudio = Boolean(extSpec?.supportsSourceAudioExtraction);
   const extTailSeconds = extSpec?.defaultTailSeconds ?? 5;
   const extRangeLabel = extSpec?.minSeconds !== undefined && extSpec?.maxSeconds !== undefined
     ? `${extSpec.minSeconds}–${extSpec.maxSeconds}s clip`
     : 'Full clip';
-  const extSourceMode = controls.extension?.sourceMode ?? 'tail_5s';
+  const extSourceMode = controls.extension?.sourceMode ?? extDefaultSourceMode;
   const extIncludeSourceAudio = effectiveIncludeSourceAudio(currentModel, controls);
+
+  const ratioOmitted = isVideo && (omittedParams.has('ratio') || omniTask === 'edit' || omniTask === 'extend');
+  const resOmitted = isVideo && omittedParams.has('resolution');
+  const durationOmitted = isVideo && omittedParams.has('duration');
+  const durationLockedAuto = isVideo && omniTask === 'edit';
+  const audioOmitted = isVideo && omittedParams.has('generate_audio');
 
   const ratioOptions = currentModel?.capabilities.aspectRatios ?? [];
   const resolutionOptions = currentModel?.capabilities.resolutions ?? [];
   const fpsOptions = currentModel?.capabilities.frameRates ?? [];
-  const duration = currentModel?.capabilities.durationSeconds;
+  const duration = isVideo && !durationLockedAuto ? effectiveDurationSpec(currentModel, controls) : undefined;
   const advanced = advancedParameters(currentModel);
-  const canSeed = supportsSeed(currentModel);
+  const canSeed = supportsSeed(currentModel) && !(isVideo && omittedParams.has('seed'));
   const canGuidance = supportsGuidance(currentModel);
   const canCamera = supportsCamera(currentModel);
-  const canAudio = supportsAudio(currentModel);
+  const canAudio = supportsAudio(currentModel) && !audioOmitted;
   const canToggleAudio = supportsAudioToggle(currentModel);
 
   const resolvedRefEntries = references.map((generation) => ({
@@ -98,15 +115,16 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
     ? resolvedRefEntries.find(({ intent }) => intent === 'source_video')?.generation
     : undefined;
   const sourceVideoSilent = Boolean(sourceVideoGeneration && sourceVideoGeneration.audio === false);
-  const sourceVideoMismatchRatio = sourceVideoGeneration
+  const sourceVideoMismatchRatio = !ratioOmitted
+    && sourceVideoGeneration
     && sourceVideoGeneration.ratio
     && sourceVideoGeneration.ratio !== controls.ratio
     && ratioOptions.includes(sourceVideoGeneration.ratio)
     ? sourceVideoGeneration.ratio
     : null;
 
-  // Deterministic @ImageN / @AudioN tags matching backend prepareVideoJobReferences ordering.
-  const showTagBadges = isVideo && canAudioRef;
+  // Deterministic @ImageN / @AudioN tags matching backend prepareVideoJobReferences ordering for Muse Video 2.
+  const showTagBadges = isVideo && currentModel?.family === 'muse';
   const refTags = new Map<string, string>();
   const uploadedTags = new Map<string, string>();
   if (showTagBadges) {
@@ -159,19 +177,26 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
                 );
               })}
             </div>
+            {taskRule?.notes && !isExtendTask && <small className="extension-hint">{taskRule.notes}</small>}
           </section>
         )}
         {isExtendTask && (
           <section className="field extension-panel">
             <div className="label-row">
               <label>Extension reference</label>
-              <small className="accent">{extSourceMode === 'tail_5s' ? 'Suggested' : extRangeLabel}</small>
+              <small className="accent">
+                {extSourceMode === extDefaultSourceMode
+                  ? 'Suggested'
+                  : extSourceMode === 'tail_5s'
+                    ? `${extTailSeconds}s tail`
+                    : extRangeLabel}
+              </small>
             </div>
             <div className="segment">
               <button
                 type="button"
                 className={extSourceMode === 'tail_5s' ? 'selected' : ''}
-                onClick={() => { if (extSourceMode !== 'tail_5s') onControls({ extension: { sourceMode: 'tail_5s', includeSourceAudio: canAudioRef } }); }}
+                onClick={() => { if (extSourceMode !== 'tail_5s') onControls({ extension: { sourceMode: 'tail_5s', includeSourceAudio: extSupportsSourceAudio } }); }}
               >
                 {extTailSeconds}s tail
               </button>
@@ -183,7 +208,7 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
                 Full video
               </button>
             </div>
-            {extSourceMode === 'tail_5s' && canAudioRef && (
+            {extSourceMode === 'tail_5s' && extSupportsSourceAudio && (
               <Toggle
                 label="Source audio (@Audio1)"
                 enabled
@@ -198,8 +223,9 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
                     ? 'Selected source video was generated without audio; turn off Source audio if attaching other audio references.'
                     : `Uses the last ${extTailSeconds}s to lower input cost and prevent earlier-act bleed, while attaching full source audio as @Audio1.`)
                   : `Uses the last ${extTailSeconds}s of the source video to lower input cost and preserve final-frame motion.`)
-                : `Sends the full source clip (normalized to model specs); higher input cost than ${extTailSeconds}s tail.`}
+                : `Sends the full source clip${extDefaultSourceMode === 'full_video' ? '' : ` (higher input cost than ${extTailSeconds}s tail)`}.`}
             </small>
+            {taskRule?.notes && <small className="extension-hint">{taskRule.notes}</small>}
           </section>
         )}
         <section className="field"><div className="label-row"><label>Prompt</label><small>{controls.prompt.length} chars</small></div><textarea rows={4} value={controls.prompt} placeholder="Describe the shot…" onChange={(event) => onControls({ prompt: event.target.value })} /></section>
@@ -259,28 +285,84 @@ export function Sidebar({ catalog, controls, currentModel, references, uploadedR
         </section>
         <div className="rule" />
         {ratioOptions.length > 0 && (
+          ratioOmitted ? (
+            <section className="field">
+              <div className="label-row"><label>Aspect ratio</label><small>Follows source</small></div>
+              <div className="readonly-select">Matches source video</div>
+            </section>
+          ) : (
+            <section className="field">
+              <div className="label-row">
+                <label>Aspect ratio</label>
+                {ratioFollowsFirstFrame && <small>Follows first frame</small>}
+                {!ratioFollowsFirstFrame && sourceVideoMismatchRatio && (
+                  <button type="button" className="match-ratio-btn" onClick={() => onControls({ ratio: sourceVideoMismatchRatio })}>
+                    Match source ({sourceVideoMismatchRatio})
+                  </button>
+                )}
+              </div>
+              <div className="chips">
+                {ratioOptions.map((ratio) => {
+                  const selected = ratioFollowsFirstFrame ? ratio === 'adaptive' : controls.ratio === ratio;
+                  return <button key={ratio} className={selected ? 'selected' : ''} disabled={ratioFollowsFirstFrame && ratio !== 'adaptive'} onClick={() => onControls({ ratio })}>{ratio}</button>;
+                })}
+              </div>
+            </section>
+          )
+        )}
+        {resolutionOptions.length > 0 && (
+          <div className="split">
+            <section className="field">
+              <label>Resolution</label>
+              {resOmitted ? <div className="readonly-select">Matches source</div> : <SelectOrText value={controls.res} options={resolutionOptions} onChange={(res) => onControls({ res })} />}
+            </section>
+            {isVideo && fpsOptions.length > 0 && (
+              <section className="field">
+                <label>Frame rate</label>
+                <SelectOrText value={controls.fps} options={fpsOptions} labelFor={(fps) => `${fps} fps`} onChange={(fps) => onControls({ fps: Number(fps) })} />
+              </section>
+            )}
+          </div>
+        )}
+        {qualityParam?.enum && qualityParam.enum.length > 0 && (
           <section className="field">
-            <div className="label-row">
-              <label>Aspect ratio</label>
-              {ratioFollowsFirstFrame && <small>Follows first frame</small>}
-              {!ratioFollowsFirstFrame && sourceVideoMismatchRatio && (
-                <button type="button" className="match-ratio-btn" onClick={() => onControls({ ratio: sourceVideoMismatchRatio })}>
-                  Match source ({sourceVideoMismatchRatio})
-                </button>
-              )}
-            </div>
-            <div className="chips">
-              {ratioOptions.map((ratio) => {
-                const selected = ratioFollowsFirstFrame ? ratio === 'adaptive' : controls.ratio === ratio;
-                return <button key={ratio} className={selected ? 'selected' : ''} disabled={ratioFollowsFirstFrame && ratio !== 'adaptive'} onClick={() => onControls({ ratio })}>{ratio}</button>;
+            <div className="label-row"><label>Quality</label></div>
+            <div className="segment">
+              {qualityParam.enum.map((option) => {
+                const value = String(option);
+                const selected = activeQuality === value;
+                const label = value === 'low' ? 'Fast' : value === 'high' ? 'Quality' : value.charAt(0).toUpperCase() + value.slice(1);
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    className={selected ? 'selected' : ''}
+                    onClick={() => onControls({ params: { quality: option } })}
+                  >
+                    {label}
+                  </button>
+                );
               })}
             </div>
           </section>
         )}
-        {resolutionOptions.length > 0 && <div className="split"><section className="field"><label>Resolution</label><SelectOrText value={controls.res} options={resolutionOptions} onChange={(res) => onControls({ res })} /></section>{isVideo && fpsOptions.length > 0 && <section className="field"><label>Frame rate</label><SelectOrText value={controls.fps} options={fpsOptions} labelFor={(fps) => `${fps} fps`} onChange={(fps) => onControls({ fps: Number(fps) })} /></section>}</div>}
+        {isVideo && (durationOmitted || durationLockedAuto) && (
+          <section className="field">
+            <div className="label-row"><label>Duration</label><small>{durationLockedAuto ? 'Auto' : 'Matches source'}</small></div>
+            <div className="readonly-select">{durationLockedAuto ? 'Auto (required for edit)' : 'Preserves source clip length'}</div>
+          </section>
+        )}
         {isVideo && duration && <DurationControl duration={duration} value={controls.length} onChange={(length) => onControls({ length })} />}
         {isVideo && canCamera && <Toggle label="Camera motion" enabled checked={controls.camera} onToggle={() => onControls({ camera: !controls.camera })} />}
-        {isVideo && canAudio && <Toggle label="Audio" enabled={canToggleAudio} checked={controls.audio} onToggle={() => onControls({ audio: !controls.audio })} />}
+        {isVideo && canAudio && (
+          <Toggle
+            label="Audio"
+            enabled={canToggleAudio}
+            checked={controls.audio}
+            title={canToggleAudio ? undefined : 'Audio is always generated by this model'}
+            onToggle={() => onControls({ audio: !controls.audio })}
+          />
+        )}
         {!isVideo && canGuidance && <section className="field"><div className="label-row"><label>Guidance</label><small className="accent">{controls.guidance}</small></div><input type="range" min={1} max={15} step={0.5} value={controls.guidance} onChange={(event) => onControls({ guidance: Number(event.target.value) })} /></section>}
         {canSeed && <section className="field seed-row"><label>Seed</label><div className="seed-box"><div className={`seed-input-wrap ${controls.seed !== '' ? 'has-seed' : ''}`}><input type="text" inputMode="numeric" pattern="[0-9]*" placeholder="random" value={controls.seed} onChange={(event) => { const value = event.target.value.replace(/\D/g, ''); onControls({ seed: value === '' ? '' : Number(value) }); }} />{controls.seed !== '' && <button className="seed-clear" onClick={() => onControls({ seed: '' })} aria-label="Clear seed"><X size={13} strokeWidth={2.4} /></button>}</div><button className="seed-randomize" onClick={() => onControls({ seed: Math.floor(Math.random() * 900000) })} aria-label="Randomize seed">↻</button></div></section>}
         {advanced.length > 0 && <details className="field advanced-section"><summary>Advanced</summary><div className="advanced-grid">{advanced.map((param) => <AdvancedParamField key={param.name} param={param} value={controls.params[param.name]} onChange={(value) => onControls({ params: { [param.name]: value } })} />)}</div></details>}

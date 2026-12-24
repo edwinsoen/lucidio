@@ -61,7 +61,7 @@ export function supportedReferenceIntentsForModel(model: ModelCatalogEntry): Vid
   if (model.modality !== 'video') return [];
   const tasks = new Set(model.capabilities.tasks);
   const intents = new Set<VideoReferenceIntent>();
-  if (tasks.has('multimodal-reference-to-video') || tasks.has('image-to-video-first-frame') || tasks.has('image-to-video-first-and-last-frames')) intents.add('image_reference');
+  if (tasks.has('multimodal-reference-to-video')) intents.add('image_reference');
   if (tasks.has('image-to-video-first-frame') || tasks.has('image-to-video-first-and-last-frames')) intents.add('first_frame');
   if (tasks.has('image-to-video-first-and-last-frames')) intents.add('last_frame');
   if (tasks.has('video-reference') || tasks.has('video-modification') || tasks.has('video-extension')) intents.add('source_video');
@@ -111,30 +111,132 @@ function validateVideoRequest(raw: Record<string, unknown>, model: ModelCatalogE
     providerParams.return_last_frame = true;
   }
 
+  const taskParam = parameter(model, 'task');
+  const effectiveTask = typeof providerParams.task === 'string'
+    ? providerParams.task
+    : typeof taskParam?.default === 'string'
+      ? taskParam.default
+      : typeof taskParam?.enum?.[0] === 'string'
+        ? taskParam.enum[0]
+        : undefined;
+  const taskRule = effectiveTask ? model.capabilities.taskRules?.[effectiveTask] : undefined;
+  const omittedForTask = new Set(taskRule?.omitParameters ?? []);
+
   setCanonicalParameter(providerParams, model, 'resolution', res);
   setCanonicalParameter(providerParams, model, 'ratio', ratio);
+
   const length = optionalNumber(raw.length, 'length');
-  if (length !== undefined) setCanonicalParameter(providerParams, model, 'duration', validateCatalogParamValue(parameter(model, 'duration') ?? parameter(model, 'length') ?? syntheticDuration(model), length));
+  const effectiveLength = length ?? (typeof providerParams.duration === 'number' ? providerParams.duration : undefined);
+  if (!omittedForTask.has('duration') && effectiveLength !== undefined) {
+    const durationDescriptor = taskRule?.durationSeconds
+      ? {
+        name: 'duration',
+        type: 'integer',
+        minimum: taskRule.durationSeconds.minimum,
+        maximum: taskRule.durationSeconds.maximum
+      }
+      : (parameter(model, 'duration') ?? parameter(model, 'length') ?? syntheticDuration(model));
+    setCanonicalParameter(providerParams, model, 'duration', validateCatalogParamValue(durationDescriptor, effectiveLength));
+  }
+
   const fps = optionalNumber(raw.fps, 'fps');
   if (fps !== undefined && model.capabilities.frameRates?.length && !model.capabilities.frameRates.includes(fps)) throw new RequestValidationError('Unsupported frame rate', `${fps}fps is not supported by ${model.displayName}.`);
+
   const audio = optionalBoolean(raw.audio, 'audio');
   if (audio !== undefined && parameter(model, 'generate_audio')) setCanonicalParameter(providerParams, model, 'generate_audio', audio);
+
   const camera = optionalBoolean(raw.camera, 'camera');
   if (camera !== undefined && parameter(model, 'camera_fixed')) setCanonicalParameter(providerParams, model, 'camera_fixed', !camera);
+
   const seed = raw.seed === '' || raw.seed === undefined ? undefined : optionalNumber(raw.seed, 'seed');
-  if (seed !== undefined && parameter(model, 'seed')) setCanonicalParameter(providerParams, model, 'seed', validateCatalogParamValue(parameter(model, 'seed')!, seed));
+  if (!omittedForTask.has('seed') && seed !== undefined && parameter(model, 'seed')) {
+    setCanonicalParameter(providerParams, model, 'seed', validateCatalogParamValue(parameter(model, 'seed')!, seed));
+  }
+
+  for (const omittedKey of omittedForTask) {
+    delete providerParams[omittedKey];
+  }
+
+  // Model-specific parameter coupling constraints
+  if (providerParams.dynamic_range === 'hdr' && res !== '4K') {
+    throw new RequestValidationError('HDR requires 4K resolution', `${model.displayName} supports HDR dynamic_range only at 4K resolution.`);
+  }
+  if (model.provider === 'openrouter' && providerParams.draft === true && res !== '720p') {
+    throw new RequestValidationError('Draft mode requires 720p resolution', `${model.displayName} draft mode supports 720p resolution only.`);
+  }
+  if (providerParams.omni_reference_task_type === 'edit' || providerParams.omni_reference_task_type === 'extend') {
+    delete providerParams.ratio;
+    if (providerParams.omni_reference_task_type === 'edit') {
+      if (providerParams.duration !== undefined && providerParams.duration !== -1) {
+        throw new RequestValidationError(
+          'Auto duration required for edit',
+          `${model.displayName} requires Auto (-1) duration when omni_reference_task_type is "edit".`
+        );
+      }
+      providerParams.duration = -1;
+    }
+  }
+  if (
+    model.id === 'heygen/heygen-video-1'
+    && typeof providerParams.duration === 'number'
+    && providerParams.duration > 15
+    && (providerParams.prompt_enhancement === 'ultraquality' || providerParams.prompt_enhancement === 'disabled')
+  ) {
+    throw new RequestValidationError(
+      'Duration exceeds enhancement limit',
+      `${model.displayName} caps duration at 15s when prompt_enhancement is "${providerParams.prompt_enhancement}".`
+    );
+  }
 
   const references = validateReferences(raw.references, model, 'video', mediaKeyPrefix);
-  const taskParam = parameter(model, 'task');
-  const effectiveTask = providerParams.task ?? taskParam?.default ?? taskParam?.enum?.[0];
+  const sourceVideoRefs = references.filter((reference) => reference.intent === 'source_video');
+  const sourceVideoCount = sourceVideoRefs.length;
+
+  if (
+    model.id === 'heygen/heygen-video-1'
+    && (res === '1080p' || res === '2K')
+    && !references.some((reference) => reference.intent === 'first_frame')
+    && ratio !== '16:9'
+    && ratio !== '9:16'
+  ) {
+    throw new RequestValidationError(
+      'Unsupported aspect ratio for resolution',
+      `${model.displayName} supports only 16:9 or 9:16 at ${res} resolution for text and reference modes.`
+    );
+  }
+  if (
+    model.provider === 'openrouter'
+    && model.family === 'veo'
+    && references.some((reference) => reference.intent === 'image_reference')
+    && providerParams.duration !== undefined
+    && providerParams.duration !== 8
+  ) {
+    throw new RequestValidationError(
+      'Reference images require 8s duration',
+      `${model.displayName} supports 8s duration only when using image references.`
+    );
+  }
+
   if (effectiveTask === 'edit' || effectiveTask === 'extend') {
     if (providerParams.task === undefined) {
       providerParams.task = effectiveTask;
     }
-    const sourceVideoCount = references.filter((reference) => reference.intent === 'source_video').length;
     if (sourceVideoCount !== 1) {
       throw new RequestValidationError('Source video required', `Task "${effectiveTask}" requires exactly one source_video reference.`);
     }
+  }
+  if (taskRule?.onlySourceVideoReferences && references.some((reference) => reference.intent !== 'source_video')) {
+    throw new RequestValidationError(
+      'Only source video allowed',
+      `${model.displayName} ${effectiveTask} accepts only a single source_video reference.`
+    );
+  }
+
+  if ((providerParams.omni_reference_task_type === 'edit' || providerParams.omni_reference_task_type === 'extend') && sourceVideoCount < 1) {
+    throw new RequestValidationError(
+      'Source video required',
+      `omni_reference_task_type "${providerParams.omni_reference_task_type}" requires at least one source_video reference.`
+    );
   }
 
   let extension: VideoExtensionOptions | undefined;
@@ -142,13 +244,13 @@ function validateVideoRequest(raw: Record<string, unknown>, model: ModelCatalogE
     if (!model.capabilities.tasks.includes('video-extension')) {
       throw new RequestValidationError('Unsupported task', `${model.displayName} does not support video extension.`);
     }
-    extension = validateExtensionOptions(raw.extension);
+    extension = validateExtensionOptions(raw.extension, model.capabilities.extensionInput);
     if (extension.includeSourceAudio) {
       if (extension.sourceMode !== 'tail_5s') {
         throw new RequestValidationError('Invalid extension options', 'includeSourceAudio can only be enabled when sourceMode is tail_5s.');
       }
-      if (!supportedReferenceIntentsForModel(model).includes('audio_reference')) {
-        throw new RequestValidationError('Unsupported extension options', `${model.displayName} does not support audio references for source audio extraction.`);
+      if (!model.capabilities.extensionInput?.supportsSourceAudioExtraction) {
+        throw new RequestValidationError('Unsupported extension options', `${model.displayName} does not support source audio extraction during video extension.`);
       }
     }
     const explicitAudioCount = references.filter((reference) => reference.intent === 'audio_reference').length;
@@ -159,6 +261,17 @@ function validateVideoRequest(raw: Record<string, unknown>, model: ModelCatalogE
         `${model.displayName} supports at most ${model.capabilities.maxReferenceAudios} audio reference(s)${extension.includeSourceAudio ? ' (including source audio)' : ''}.`
       );
     }
+    if (model.capabilities.maxTotalReferences !== undefined) {
+      const effectiveNonFrameTotal = references.filter(
+        (reference) => reference.intent === 'image_reference' || reference.intent === 'source_video' || reference.intent === 'audio_reference'
+      ).length + (extension.includeSourceAudio ? 1 : 0);
+      if (effectiveNonFrameTotal > model.capabilities.maxTotalReferences) {
+        throw new RequestValidationError(
+          'Too many references',
+          `${model.displayName} supports at most ${model.capabilities.maxTotalReferences} reference(s) in total.`
+        );
+      }
+    }
     if (model.family === 'muse' && /(?<![A-Za-z0-9_])@Video\d+\b/i.test(prompt)) {
       throw new RequestValidationError(
         'Invalid extend prompt tag',
@@ -167,6 +280,46 @@ function validateVideoRequest(raw: Record<string, unknown>, model: ModelCatalogE
     }
   } else if (raw.extension !== undefined) {
     throw new RequestValidationError('Unsupported extension options', 'extension options are only accepted when task is "extend".');
+  }
+
+  // Pre-flight source video duration bounds from taskRules (edit) and extensionInput (extend).
+  if (sourceVideoCount === 1) {
+    const srcDuration = sourceVideoRefs[0]?.media.durationSeconds;
+    if (srcDuration !== undefined && Number.isFinite(srcDuration)) {
+      if (effectiveTask === 'edit' && taskRule?.maxSourceVideoSeconds !== undefined && srcDuration > taskRule.maxSourceVideoSeconds + 0.02) {
+        throw new RequestValidationError(
+          'Source video too long',
+          `${model.displayName} edit accepts source videos up to ${taskRule.maxSourceVideoSeconds}s (got ${srcDuration.toFixed(1)}s).`
+        );
+      }
+      if (effectiveTask === 'extend') {
+        const extSpec = model.capabilities.extensionInput;
+        if (extSpec?.minSeconds !== undefined && srcDuration < extSpec.minSeconds - 0.02) {
+          throw new RequestValidationError(
+            'Source video too short',
+            `${model.displayName} extend requires a source video of at least ${extSpec.minSeconds}s (got ${srcDuration.toFixed(1)}s).`
+          );
+        }
+        if (extension?.sourceMode === 'full_video') {
+          if (extSpec?.maxSeconds !== undefined && srcDuration > extSpec.maxSeconds + 0.02) {
+            throw new RequestValidationError(
+              'Source video too long',
+              `${model.displayName} extend accepts source videos up to ${extSpec.maxSeconds}s (got ${srcDuration.toFixed(1)}s).`
+            );
+          }
+          if (
+            model.id === 'google/gemini-omni-1.2-flash'
+            && typeof providerParams.duration === 'number'
+            && srcDuration + providerParams.duration > 30 + 0.02
+          ) {
+            throw new RequestValidationError(
+              'Combined video too long',
+              `${model.displayName} extend caps combined source + continuation length at 30s (got ${(srcDuration + providerParams.duration).toFixed(1)}s).`
+            );
+          }
+        }
+      }
+    }
   }
 
   // BytePlus first-frame and first-and-last-frame generation require ratio=adaptive
@@ -183,9 +336,12 @@ function validateVideoRequest(raw: Record<string, unknown>, model: ModelCatalogE
   };
 }
 
-function validateExtensionOptions(value: unknown): VideoExtensionOptions {
+function validateExtensionOptions(
+  value: unknown,
+  spec?: ModelCatalogEntry['capabilities']['extensionInput']
+): VideoExtensionOptions {
   if (value === undefined) {
-    return { sourceMode: 'tail_5s', includeSourceAudio: false };
+    return { sourceMode: spec?.defaultSourceMode ?? 'tail_5s', includeSourceAudio: false };
   }
   const raw = record(value, 'extension');
   for (const key of Object.keys(raw)) {
@@ -417,6 +573,13 @@ function validateVideoReferences(value: unknown[], model: ModelCatalogEntry, med
   if (model.capabilities.maxReferenceAudios !== undefined && audioReferenceCount > model.capabilities.maxReferenceAudios) {
     throw new RequestValidationError('Too many audio references', `${model.displayName} supports at most ${model.capabilities.maxReferenceAudios} audio reference(s).`);
   }
+  const nonFrameReferenceCount = imageReferenceCount + sourceVideoCount + audioReferenceCount;
+  if (model.capabilities.maxTotalReferences !== undefined && nonFrameReferenceCount > model.capabilities.maxTotalReferences) {
+    throw new RequestValidationError('Too many references', `${model.displayName} supports at most ${model.capabilities.maxTotalReferences} reference(s) in total.`);
+  }
+  if (model.capabilities.audioReferenceRequiresVisual && audioReferenceCount > 0 && imageReferenceCount === 0 && sourceVideoCount === 0) {
+    throw new RequestValidationError('Visual reference required', `${model.displayName} requires at least one image or video reference when using audio references.`);
+  }
 
   return references;
 }
@@ -489,11 +652,17 @@ function validateCatalogParamValue(param: ParameterDescriptor, value: CatalogVal
     if (param.minimum !== undefined && value < param.minimum) throw new RequestValidationError('Invalid parameter value', `${param.name} must be >= ${param.minimum}.`);
     if (param.maximum !== undefined && value > param.maximum) throw new RequestValidationError('Invalid parameter value', `${param.name} must be <= ${param.maximum}.`);
   }
-  if (param.type === 'number' && typeof value === 'number') {
+  if (param.type === 'number') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) throw new RequestValidationError('Invalid parameter value', `${param.name} must be a number.`);
     if (param.minimum !== undefined && value < param.minimum) throw new RequestValidationError('Invalid parameter value', `${param.name} must be >= ${param.minimum}.`);
     if (param.maximum !== undefined && value > param.maximum) throw new RequestValidationError('Invalid parameter value', `${param.name} must be <= ${param.maximum}.`);
   }
-  if (param.type === 'string' && typeof value !== 'string') throw new RequestValidationError('Invalid parameter value', `${param.name} must be a string.`);
+  if (param.type === 'string') {
+    if (typeof value !== 'string') throw new RequestValidationError('Invalid parameter value', `${param.name} must be a string.`);
+    if (param.maxLength !== undefined && value.length > param.maxLength) {
+      throw new RequestValidationError('Invalid parameter value', `${param.name} must be at most ${param.maxLength} characters.`);
+    }
+  }
   return value;
 }
 
@@ -504,7 +673,14 @@ function setCanonicalParameter(params: Record<string, CatalogValue>, model: Mode
 }
 
 function syntheticDuration(model: ModelCatalogEntry): ParameterDescriptor {
-  return { name: 'duration', type: 'integer', minimum: model.capabilities.durationSeconds?.minimum, maximum: model.capabilities.durationSeconds?.maximum, supportsIntelligent: model.capabilities.durationSeconds?.intelligent };
+  return {
+    name: 'duration',
+    type: 'integer',
+    minimum: model.capabilities.durationSeconds?.minimum,
+    maximum: model.capabilities.durationSeconds?.maximum,
+    enum: model.capabilities.durationSeconds?.values,
+    supportsIntelligent: model.capabilities.durationSeconds?.intelligent
+  };
 }
 
 function parameter(model: ModelCatalogEntry, name: string): ParameterDescriptor | undefined {

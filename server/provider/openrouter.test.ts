@@ -4,7 +4,7 @@ import { loadModelCatalog, type ModelCatalogEntry } from '../modelCatalog.js';
 import type { OpenRouterConfig } from '../providerConfig.js';
 import { HttpStatusError, type RetryPolicy } from '../retry.js';
 import type { VideoThumbnail } from './videoThumbnail.js';
-import { OpenRouterVideoAdapter } from './openRouterVideoAdapter.js';
+import { buildCreateRequestBody, OpenRouterVideoAdapter } from './openRouterVideoAdapter.js';
 import { VideoProviderError } from './videoAdapter.js';
 
 const catalog = loadModelCatalog();
@@ -397,5 +397,149 @@ describe('OpenRouterVideoAdapter (/api/v1/videos)', () => {
         && !err.publicMessage.includes('secret.example')
         && err.publicMessage.includes('Safety policy rejected prompt')
     );
+  });
+
+  it('builds exact provider.options passthroughs, quality tiers, auto durations, and task omissions across OpenRouter models', () => {
+    const srcVid = { generationId: 'v1', intent: 'source_video' as const, url: 'https://tos.example.test/src.mp4', contentType: 'video/mp4', kind: 'video' as const };
+
+    // Table-driven passthrough coverage across all 6 upstream provider routing shapes (flat, nested, sendDefault vs omit-default)
+    const passthroughCases: Array<{
+      modelId: string;
+      params: Record<string, string | number | boolean>;
+      expectedProvider?: Record<string, unknown>;
+      omittedKeys?: string[];
+    }> = [
+      {
+        modelId: 'bytedance/seedance-2.6',
+        params: { resolution: '4K', ratio: '21:9', duration: -1, generate_audio: true, seed: 77, omni_reference_task_type: 'auto', watermark: false },
+        expectedProvider: { options: { seed: { watermark: false }, byteplus: { watermark: false } } }
+      },
+      {
+        modelId: 'bytedance/seedance-2.6',
+        params: { resolution: '1080p', ratio: '16:9', duration: -1, omni_reference_task_type: 'edit', watermark: true },
+        expectedProvider: { options: { seed: { omni_reference_task_type: 'edit', watermark: true }, byteplus: { omni_reference_task_type: 'edit', watermark: true } } },
+        omittedKeys: ['aspect_ratio']
+      },
+      {
+        modelId: 'alibaba/happywan-prime',
+        params: { resolution: '4K', ratio: '16:9', duration: 30, task: 'generate', dynamic_range: 'hdr' },
+        expectedProvider: { options: { alibaba: { dynamic_range: 'hdr' } } }
+      },
+      {
+        modelId: 'alibaba/happywan-prime',
+        params: { resolution: '1080p', ratio: '16:9', duration: 15, task: 'generate', dynamic_range: 'sdr' }
+      },
+      {
+        modelId: 'black-forest-labs/flux-3-video',
+        params: { resolution: '720p', ratio: '9:21', duration: 6, generate_audio: false, draft: true, safety_tolerance: 4 },
+        expectedProvider: { options: { 'black-forest-labs': { draft: true, safety_tolerance: 4 } } }
+      },
+      {
+        modelId: 'black-forest-labs/flux-3-video',
+        params: { resolution: '1080p', ratio: '16:9', duration: 6, draft: false, safety_tolerance: 2 }
+      },
+      {
+        modelId: 'google/veo-3.1',
+        params: { resolution: '4K', ratio: '16:9', duration: 6, seed: 101, negative_prompt: 'blurry, low quality', enhance_prompt: false, person_generation: 'disallow' },
+        expectedProvider: { options: { 'google-vertex': { parameters: { negativePrompt: 'blurry, low quality', enhancePrompt: false, personGeneration: 'disallow' } } } }
+      },
+      {
+        modelId: 'google/veo-3.1-lite',
+        params: { resolution: '720p', ratio: '16:9', duration: 4, negative_prompt: '   ', enhance_prompt: true, person_generation: 'default' }
+      },
+      {
+        modelId: 'heygen/heygen-video-1',
+        params: { resolution: '768p', ratio: '16:9', duration: 10, seed: 55, prompt_enhancement: 'ultraquality' },
+        expectedProvider: { options: { heygen: { prompt_enhancement: 'ultraquality' } } },
+        omittedKeys: ['generate_audio']
+      },
+      {
+        modelId: 'minimax/hailuo-3',
+        params: { resolution: '2K', ratio: '16:9', duration: 5, generate_audio: true, aigc_watermark: true },
+        expectedProvider: { options: { minimax: { aigc_watermark: true } } }
+      },
+      {
+        modelId: 'runway/gen-4.5',
+        params: { resolution: '720p', ratio: '16:9', duration: 5, seed: 9, public_figure_threshold: 'low' },
+        expectedProvider: { options: { runway: { contentModeration: { publicFigureThreshold: 'low' } } } },
+        omittedKeys: ['generate_audio']
+      }
+    ];
+
+    for (const tc of passthroughCases) {
+      const body = buildCreateRequestBody({ model: model(tc.modelId), endpointId: tc.modelId, prompt: 'test shot', params: tc.params, references: [] });
+      if (tc.expectedProvider) assert.deepEqual(body.provider, tc.expectedProvider, tc.modelId);
+      else assert.equal('provider' in body, false, `${tc.modelId} should omit default provider options`);
+      for (const key of tc.omittedKeys ?? []) assert.equal(key in body, false, `${tc.modelId} should omit ${key}`);
+    }
+
+    // FLUX 3.1 Video: quality tier + mixed image/video/audio input_references
+    const flux31 = buildCreateRequestBody({
+      model: model('black-forest-labs/flux-3-1-video'),
+      endpointId: 'black-forest-labs/flux-3-1-video',
+      prompt: 'Studio commercial cut',
+      params: { resolution: '2K', ratio: '2:1', duration: 10, quality: 'low' },
+      references: [
+        { generationId: 'i1', intent: 'image_reference', url: 'https://tos.example.test/i1.png', contentType: 'image/png', kind: 'image' },
+        srcVid,
+        { generationId: 'a1', intent: 'audio_reference', url: 'https://tos.example.test/a1.wav', contentType: 'audio/wav', kind: 'audio' }
+      ]
+    });
+    assert.deepEqual(flux31, {
+      model: 'black-forest-labs/flux-3-1-video',
+      prompt: 'Studio commercial cut',
+      resolution: '2K',
+      aspect_ratio: '2:1',
+      duration: 10,
+      quality: 'low',
+      input_references: [
+        { type: 'image_url', image_url: { url: 'https://tos.example.test/i1.png' } },
+        { type: 'video_url', video_url: { url: 'https://tos.example.test/src.mp4' } },
+        { type: 'audio_url', audio_url: { url: 'https://tos.example.test/a1.wav' } }
+      ]
+    });
+
+    // Task omissions: xAI edit/extend & HappyWan edit/extend
+    assert.deepEqual(buildCreateRequestBody({
+      model: model('x-ai/grok-imagine-video'),
+      endpointId: 'x-ai/grok-imagine-video',
+      prompt: 'Metallic jacket',
+      params: { resolution: '720p', ratio: '5:2', duration: 5, generate_audio: true, task: 'edit' },
+      references: [srcVid]
+    }), {
+      model: 'x-ai/grok-imagine-video',
+      prompt: 'Metallic jacket',
+      task: 'edit',
+      input_references: [{ type: 'video_url', video_url: { url: 'https://tos.example.test/src.mp4' } }]
+    });
+
+    assert.deepEqual(buildCreateRequestBody({
+      model: model('x-ai/grok-imagine-video'),
+      endpointId: 'x-ai/grok-imagine-video',
+      prompt: 'Continue chase',
+      params: { resolution: '720p', ratio: '16:9', duration: 6, generate_audio: false, task: 'extend' },
+      references: [srcVid]
+    }), {
+      model: 'x-ai/grok-imagine-video',
+      prompt: 'Continue chase',
+      duration: 6,
+      task: 'extend',
+      input_references: [{ type: 'video_url', video_url: { url: 'https://tos.example.test/src.mp4' } }]
+    });
+
+    assert.deepEqual(buildCreateRequestBody({
+      model: model('alibaba/happywan-prime'),
+      endpointId: 'alibaba/happywan-prime',
+      prompt: 'Clay style',
+      params: { resolution: '1080p', ratio: '16:9', duration: 5, generate_audio: true, task: 'edit' },
+      references: [srcVid]
+    }), {
+      model: 'alibaba/happywan-prime',
+      prompt: 'Clay style',
+      resolution: '1080p',
+      generate_audio: true,
+      task: 'edit',
+      input_references: [{ type: 'video_url', video_url: { url: 'https://tos.example.test/src.mp4' } }]
+    });
   });
 });

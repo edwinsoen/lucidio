@@ -1,25 +1,72 @@
-import type { AppState, CatalogValue, GenerationControls, ModelCatalog, ModelCatalogCache, ModelCatalogEntry, OutputMode, ParameterDescriptor, VideoExtensionOptions } from '../types';
+import type {
+  AppState,
+  CatalogValue,
+  DurationCapability,
+  GenerationControls,
+  ModelCatalog,
+  ModelCatalogCache,
+  ModelCatalogEntry,
+  OutputMode,
+  ParameterDescriptor,
+  TaskRule,
+  VideoExtensionOptions
+} from '../types';
 import { MODEL_CATALOG_TTL_MS } from './data';
 
 export type ParamPatch = Record<string, CatalogValue | undefined>;
 
 const DEFAULT_RATIOS = ['16:9', '9:16', '1:1', '4:3', '21:9'];
 const ADVANCED_PARAM_NAMES = [
-  'quality',
   'service_tier',
+  'omni_reference_task_type',
+  'dynamic_range',
+  'prompt_enhancement',
+  'draft',
+  'safety_tolerance',
   'watermark',
+  'aigc_watermark',
   'frames',
   'output_format',
   'background',
   'optimize_prompt_options.mode',
   'priority',
   'negative_prompt',
-  'person_generation'
+  'enhance_prompt',
+  'person_generation',
+  'public_figure_threshold'
 ];
 const EXCLUDED_PARAM_NAMES = new Set(['model', 'prompt', 'content', 'image', 'callback_url', 'execution_expires_after', 'safety_identifier']);
+const PARAM_LABELS: Record<string, string> = {
+  omni_reference_task_type: 'Reference task',
+  aigc_watermark: 'AIGC watermark',
+  public_figure_threshold: 'Public figure filter'
+};
+const DISPLAY_VALUE_LABELS: Record<string, string> = {
+  sdr: 'SDR',
+  hdr: 'HDR',
+  turbo: 'Turbo',
+  ultraquality: 'Ultra quality',
+  disabled: 'Disabled',
+  allow_adult: 'Allow adults',
+  allow_all: 'Allow all',
+  disallow: "Don't allow"
+};
 
 export function clamp(n: number, lo: number, hi: number) {
   return Math.min(Math.max(n, lo), hi);
+}
+
+function nearestNumber(target: number, values: number[]): number {
+  let best = values[0];
+  let bestDist = Math.abs(target - best);
+  for (let i = 1; i < values.length; i += 1) {
+    const dist = Math.abs(target - values[i]);
+    if (dist < bestDist) {
+      best = values[i];
+      bestDist = dist;
+    }
+  }
+  return best;
 }
 
 export function isCacheFresh(cache: ModelCatalogCache, now = Date.now()) {
@@ -60,6 +107,42 @@ export function taskParameter(model: ModelCatalogEntry | null): ParameterDescrip
   return parameter(model, 'task');
 }
 
+export function activeTaskForControls(
+  model: ModelCatalogEntry | null | undefined,
+  ctl: Pick<GenerationControls, 'mode' | 'params'>
+): string | undefined {
+  if (!model || ctl.mode !== 'video') return undefined;
+  const taskParam = taskParameter(model);
+  if (!taskParam) return undefined;
+  const raw = ctl.params.task ?? taskParam.default ?? taskParam.enum?.[0];
+  return typeof raw === 'string' ? raw : undefined;
+}
+
+export function activeTaskRule(
+  model: ModelCatalogEntry | null | undefined,
+  ctl: Pick<GenerationControls, 'mode' | 'params'>
+): TaskRule | null {
+  const task = activeTaskForControls(model, ctl);
+  if (!task) return null;
+  return model?.capabilities.taskRules?.[task] ?? null;
+}
+
+export function effectiveDurationSpec(
+  model: ModelCatalogEntry | null | undefined,
+  ctl: Pick<GenerationControls, 'mode' | 'params'>
+): DurationCapability | undefined {
+  if (!model || model.modality !== 'video') return undefined;
+  const rule = activeTaskRule(model, ctl);
+  if (rule?.omitParameters?.includes('duration')) return undefined;
+  if (rule?.durationSeconds) {
+    return {
+      minimum: rule.durationSeconds.minimum,
+      maximum: rule.durationSeconds.maximum
+    };
+  }
+  return model.capabilities.durationSeconds;
+}
+
 export function supportsVideoExtension(model: ModelCatalogEntry | null | undefined): boolean {
   if (!model || model.modality !== 'video') return false;
   if (!model.capabilities.tasks.includes('video-extension')) return false;
@@ -78,8 +161,13 @@ function normalizeExtensionOptions(
   model: ModelCatalogEntry,
   value?: Partial<VideoExtensionOptions>
 ): VideoExtensionOptions {
-  const sourceMode = value?.sourceMode === 'full_video' ? 'full_video' : 'tail_5s';
-  const includeSourceAudio = sourceMode === 'tail_5s' && supportsAudioReference(model)
+  const extSpec = model.capabilities.extensionInput;
+  const defaultMode = extSpec?.defaultSourceMode ?? 'tail_5s';
+  const sourceMode = value?.sourceMode === 'full_video' || value?.sourceMode === 'tail_5s'
+    ? value.sourceMode
+    : defaultMode;
+  const supportsSourceAudio = Boolean(extSpec?.supportsSourceAudioExtraction);
+  const includeSourceAudio = sourceMode === 'tail_5s' && supportsSourceAudio
     ? (value?.includeSourceAudio !== undefined ? Boolean(value.includeSourceAudio) : true)
     : false;
   return { sourceMode, includeSourceAudio };
@@ -90,8 +178,7 @@ export function resolveExtensionOptions(
   ctl: Pick<GenerationControls, 'mode' | 'params' | 'extension'>
 ): VideoExtensionOptions | undefined {
   if (!model || ctl.mode !== 'video' || !supportsVideoExtension(model)) return undefined;
-  const taskParam = taskParameter(model);
-  const activeTask = String(ctl.params.task ?? taskParam?.default ?? taskParam?.enum?.[0] ?? '');
+  const activeTask = activeTaskForControls(model, ctl);
   if (activeTask !== 'extend') return undefined;
   return normalizeExtensionOptions(model, ctl.extension);
 }
@@ -137,7 +224,10 @@ export function catalogValueKey(value: CatalogValue) {
 }
 
 export function parameterLabel(name: string): string {
-  return name.split('.').pop()?.replace(/_/g, ' ') ?? name;
+  const leaf = name.split('.').pop() ?? name;
+  if (PARAM_LABELS[leaf]) return PARAM_LABELS[leaf];
+  const words = leaf.replace(/_/g, ' ');
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : words;
 }
 
 export function displayCatalogValue(value: CatalogValue): string {
@@ -145,6 +235,7 @@ export function displayCatalogValue(value: CatalogValue): string {
   if (value === null) return 'null';
   if (Array.isArray(value)) return value.map(displayCatalogValue).join(', ');
   if (typeof value === 'object') return JSON.stringify(value);
+  if (typeof value === 'string' && DISPLAY_VALUE_LABELS[value]) return DISPLAY_VALUE_LABELS[value];
   return String(value);
 }
 
@@ -164,8 +255,10 @@ function normalizeParamValue(param: ParameterDescriptor, value: CatalogValue | u
     return allowed.has(catalogValueKey(value)) ? value : fallback;
   }
   if (param.type === 'boolean') return typeof value === 'boolean' ? value : fallback;
-  if ((param.type === 'integer' || param.type === 'number') && typeof value === 'number' && Number.isFinite(value)) {
-    return clamp(value, param.minimum ?? Number.NEGATIVE_INFINITY, param.maximum ?? Number.POSITIVE_INFINITY);
+  if (param.type === 'integer' || param.type === 'number') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+    const clamped = clamp(value, param.minimum ?? Number.NEGATIVE_INFINITY, param.maximum ?? Number.POSITIVE_INFINITY);
+    return param.type === 'integer' ? Math.round(clamped) : clamped;
   }
   if (param.type === 'string') return typeof value === 'string' ? value : fallback;
   return value;
@@ -173,7 +266,8 @@ function normalizeParamValue(param: ParameterDescriptor, value: CatalogValue | u
 
 function normalizeParams(model: ModelCatalogEntry | null, params: Record<string, CatalogValue> | undefined, patch?: ParamPatch): Record<string, CatalogValue> {
   const next: Record<string, CatalogValue> = {};
-  const managed = [...(taskParameter(model) ? [taskParameter(model)!] : []), ...advancedParameters(model)];
+  const promoted = [taskParameter(model), parameter(model, 'quality')].filter((item): item is ParameterDescriptor => item !== null);
+  const managed = [...promoted, ...advancedParameters(model)];
   for (const param of managed) {
     const patched = patch && Object.prototype.hasOwnProperty.call(patch, param.name);
     const normalized = normalizeParamValue(param, patched ? patch[param.name] : params?.[param.name]);
@@ -189,6 +283,27 @@ function preferredOption(options: string[] | undefined, current: string, fallbac
   return options[0];
 }
 
+function normalizeDurationValue(
+  spec: DurationCapability,
+  current: number,
+  defaultValue: number | undefined,
+  preferDefault: boolean
+): number {
+  if (spec.intelligent !== undefined && current === spec.intelligent) return current;
+  if (spec.values?.length) {
+    if (spec.values.includes(current)) return current;
+    if (preferDefault && defaultValue !== undefined && spec.values.includes(defaultValue)) return defaultValue;
+    return nearestNumber(current, spec.values);
+  }
+  if (current < spec.minimum || current > spec.maximum) {
+    if (preferDefault && defaultValue !== undefined && defaultValue >= spec.minimum && defaultValue <= spec.maximum) {
+      return defaultValue;
+    }
+    return clamp(current, spec.minimum, spec.maximum);
+  }
+  return current;
+}
+
 export function normalizeControls(catalog: ModelCatalog | null, ctl: GenerationControls, patch: Partial<GenerationControls> & { params?: ParamPatch } = {}): GenerationControls {
   const next = { ...ctl, ...patch, params: { ...(ctl.params ?? {}), ...(patch.params ?? {}) } };
   if (!catalog?.models.length) return next;
@@ -202,6 +317,7 @@ export function normalizeControls(catalog: ModelCatalog | null, ctl: GenerationC
   const resolutionDefault = parameter(model, 'resolution')?.default;
   const ratioDefault = parameter(model, 'ratio')?.default;
   const audioDefault = parameter(model, 'generate_audio')?.default;
+  const durationDefault = parameter(model, 'duration')?.default;
 
   next.modelId = model.id;
   next.mode = model.modality;
@@ -210,8 +326,19 @@ export function normalizeControls(catalog: ModelCatalog | null, ctl: GenerationC
   next.params = normalizeParams(model, ctl.params, patch.params);
 
   if (model.modality === 'video') {
-    const duration = model.capabilities.durationSeconds;
-    next.length = duration ? next.length === duration.intelligent ? next.length : clamp(next.length, duration.minimum, duration.maximum) : next.length;
+    const prevTask = activeTaskForControls(model, ctl);
+    const nextTask = activeTaskForControls(model, next);
+    const changedTask = !changedModel && prevTask !== nextTask;
+    const taskRule = activeTaskRule(model, next);
+    const durationSpec = effectiveDurationSpec(model, next);
+    if (durationSpec) {
+      const effectiveDefault = taskRule?.durationSeconds?.default ?? (typeof durationDefault === 'number' ? durationDefault : undefined);
+      if (changedTask && taskRule?.durationSeconds?.default !== undefined && patch.length === undefined) {
+        next.length = taskRule.durationSeconds.default;
+      } else {
+        next.length = normalizeDurationValue(durationSpec, next.length, effectiveDefault, changedModel || changedTask);
+      }
+    }
     const fps = model.capabilities.frameRates ?? [24];
     if (!fps.includes(next.fps)) next.fps = fps[0] ?? 24;
     if (supportsCamera(model)) next.camera = changedModel ? true : next.camera;
@@ -224,7 +351,7 @@ export function normalizeControls(catalog: ModelCatalog | null, ctl: GenerationC
       next.audio = false;
     }
     next.extension = supportsVideoExtension(model)
-      ? normalizeExtensionOptions(model, patch.extension ?? ctl.extension)
+      ? normalizeExtensionOptions(model, changedModel ? patch.extension : (patch.extension ?? ctl.extension))
       : undefined;
   } else {
     next.camera = false;
@@ -234,7 +361,43 @@ export function normalizeControls(catalog: ModelCatalog | null, ctl: GenerationC
 
   if (!supportsSeed(model)) next.seed = '';
   if (!supportsGuidance(model)) next.guidance = 7;
-  if (next.params.draft === true && (model.capabilities.resolutions ?? []).includes('480p')) next.res = '480p';
+
+  // Model-specific parameter couplings
+  const resolutions = model.capabilities.resolutions ?? [];
+  if (next.params.draft === true) {
+    if (model.provider === 'openrouter' && patch.res !== undefined && patch.res !== '720p' && patch.params?.draft !== true) {
+      next.params.draft = false;
+    } else if (resolutions.includes('480p')) {
+      next.res = '480p';
+    } else if (resolutions.includes('720p')) {
+      next.res = '720p';
+    }
+  }
+  if (next.params.dynamic_range === 'hdr') {
+    if (patch.params?.dynamic_range === 'hdr' && resolutions.includes('4K')) {
+      next.res = '4K';
+    } else if (next.res !== '4K') {
+      next.params.dynamic_range = 'sdr';
+    }
+  }
+  if (next.params.omni_reference_task_type === 'edit' && model.capabilities.durationSeconds?.intelligent !== undefined) {
+    next.length = model.capabilities.durationSeconds.intelligent;
+  }
+  if (model.id === 'heygen/heygen-video-1') {
+    const highRes = next.res === '1080p' || next.res === '2K';
+    if (highRes && next.ratio !== '16:9' && next.ratio !== '9:16') {
+      if (patch.ratio !== undefined && patch.res === undefined) next.res = '768p';
+      else next.ratio = '16:9';
+    }
+    const enhancement = next.params.prompt_enhancement;
+    if ((enhancement === 'ultraquality' || enhancement === 'disabled') && next.length > 15) {
+      if (patch.length !== undefined && patch.params?.prompt_enhancement === undefined) {
+        next.params.prompt_enhancement = 'quality';
+      } else {
+        next.length = 15;
+      }
+    }
+  }
   if (next.params.background === 'transparent' && (model.capabilities.outputFormats ?? []).includes('png')) next.params.output_format = 'png';
   return next;
 }

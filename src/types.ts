@@ -42,6 +42,8 @@ export interface ParameterDescriptor {
 }
 
 export interface VideoExtensionInputSpec {
+  defaultSourceMode?: 'tail_5s' | 'full_video';
+  supportsSourceAudioExtraction?: boolean;
   defaultTailSeconds?: number;
   minSeconds?: number;
   maxSeconds?: number;
@@ -51,12 +53,27 @@ export interface VideoExtensionInputSpec {
   exactResolutionByRatio?: Record<string, string>;
 }
 
+export interface DurationCapability {
+  minimum: number;
+  maximum: number;
+  values?: number[];
+  intelligent?: number;
+}
+
+export interface TaskRule {
+  omitParameters?: string[];
+  durationSeconds?: { minimum: number; maximum: number; default?: number };
+  maxSourceVideoSeconds?: number;
+  onlySourceVideoReferences?: boolean;
+  notes?: string;
+}
+
 export interface ModelCapabilities {
   tasks: string[];
   resolutions?: string[];
   aspectRatios?: string[];
   frameRates?: number[];
-  durationSeconds?: { minimum: number; maximum: number; intelligent?: number };
+  durationSeconds?: DurationCapability;
   referenceIntents?: VideoReferenceIntent[];
   outputFormats?: string[];
   responseFormats?: string[];
@@ -64,11 +81,14 @@ export interface ModelCapabilities {
   maxReferenceImages?: number;
   maxReferenceVideos?: number;
   maxReferenceAudios?: number;
+  maxTotalReferences?: number;
+  audioReferenceRequiresVisual?: boolean;
   maxOutputImages?: number;
   audio?: boolean;
   draft?: boolean;
   serviceTiers?: string[];
   extensionInput?: VideoExtensionInputSpec;
+  taskRules?: Record<string, TaskRule>;
 }
 
 export type ModelProvider = 'byteplus' | 'gemini' | 'openrouter';

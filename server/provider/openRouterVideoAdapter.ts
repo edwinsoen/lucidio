@@ -370,20 +370,64 @@ export function buildCreateRequestBody(input: VideoGenerationInput): Record<stri
     model: input.endpointId,
     prompt: input.prompt
   };
-  applyStandardParams(body, input.params);
+  const activeTask = typeof input.params.task === 'string' ? input.params.task : undefined;
+  const omitted = new Set(activeTask ? input.model.capabilities.taskRules?.[activeTask]?.omitParameters ?? [] : []);
+  if (input.params.omni_reference_task_type === 'edit' || input.params.omni_reference_task_type === 'extend') {
+    omitted.add('ratio');
+  }
+  applyStandardParams(body, input.params, omitted);
   applyReferences(body, input.references);
+  applyProviderPassthroughOptions(body, input.model, input.params, omitted);
   return body;
 }
 
-function applyStandardParams(body: Record<string, unknown>, params: Record<string, CatalogValue>): void {
-  if (typeof params.resolution === 'string') body.resolution = params.resolution;
-  if (typeof params.ratio === 'string' && params.ratio !== 'adaptive') body.aspect_ratio = params.ratio;
-  if (typeof params.size === 'string') body.size = params.size;
-  if (typeof params.duration === 'number') body.duration = params.duration;
-  if (typeof params.generate_audio === 'boolean') body.generate_audio = params.generate_audio;
-  if (typeof params.seed === 'number') body.seed = params.seed;
+function applyStandardParams(
+  body: Record<string, unknown>,
+  params: Record<string, CatalogValue>,
+  omitted: Set<string>
+): void {
+  if (!omitted.has('resolution') && typeof params.resolution === 'string') body.resolution = params.resolution;
+  if (!omitted.has('ratio') && typeof params.ratio === 'string' && params.ratio !== 'adaptive') {
+    body.aspect_ratio = params.ratio;
+  }
+  if (!omitted.has('duration') && typeof params.duration === 'number') body.duration = params.duration;
+  if (!omitted.has('generate_audio') && typeof params.generate_audio === 'boolean') body.generate_audio = params.generate_audio;
+  if (!omitted.has('seed') && typeof params.seed === 'number') body.seed = params.seed;
   if (typeof params.task === 'string') body.task = params.task;
-  if (typeof params.quality === 'string') body.quality = params.quality;
+  if (!omitted.has('quality') && typeof params.quality === 'string') body.quality = params.quality;
+}
+
+function applyProviderPassthroughOptions(
+  body: Record<string, unknown>,
+  model: VideoGenerationInput['model'],
+  params: Record<string, CatalogValue>,
+  omitted: Set<string>
+): void {
+  const options: Record<string, Record<string, unknown>> = {};
+  for (const param of model.parameters) {
+    const passthrough = param.passthrough;
+    if (!passthrough || omitted.has(param.name)) continue;
+    const rawValue = params[param.name];
+    if (rawValue === undefined) continue;
+    const value = typeof rawValue === 'string' ? rawValue.trim() : rawValue;
+    if (typeof value === 'string' && value === '') continue;
+    if (!passthrough.sendDefault && param.default !== undefined && value === param.default) continue;
+
+    for (const providerSlug of passthrough.providers) {
+      const bucket = (options[providerSlug] ??= {});
+      if (passthrough.nestedKey) {
+        const nested = (bucket[passthrough.nestedKey] as Record<string, unknown> | undefined) ?? {};
+        nested[passthrough.key] = value;
+        bucket[passthrough.nestedKey] = nested;
+      } else {
+        bucket[passthrough.key] = value;
+      }
+    }
+  }
+
+  if (Object.keys(options).length > 0) {
+    body.provider = { options };
+  }
 }
 
 function applyReferences(body: Record<string, unknown>, references: VideoReferenceInput[]): void {

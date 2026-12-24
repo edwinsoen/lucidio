@@ -51,9 +51,13 @@ export function resolveReferenceIntent(
 
 export interface VideoReferenceValidationContext {
   task?: unknown;
+  omniReferenceTaskType?: unknown;
+  onlySourceVideoReferences?: boolean;
   maxReferenceImages?: number;
   maxReferenceVideos?: number;
   maxReferenceAudios?: number;
+  maxTotalReferences?: number;
+  audioReferenceRequiresVisual?: boolean;
   includeSourceAudio?: boolean;
   modelName?: string;
 }
@@ -85,12 +89,26 @@ export function validateVideoReferenceCombination(
   if (context.maxReferenceVideos !== undefined && sourceVideoCount > context.maxReferenceVideos) {
     return `${context.modelName ?? 'This model'} supports at most ${context.maxReferenceVideos} Source video reference(s).`;
   }
-  const effectiveAudioCount = audioReferenceCount + (context.task === 'extend' && context.includeSourceAudio ? 1 : 0);
+  const sourceAudioSlot = context.task === 'extend' && context.includeSourceAudio ? 1 : 0;
+  const effectiveAudioCount = audioReferenceCount + sourceAudioSlot;
   if (context.maxReferenceAudios !== undefined && effectiveAudioCount > context.maxReferenceAudios) {
-    return `${context.modelName ?? 'This model'} supports at most ${context.maxReferenceAudios} Audio reference(s)${context.task === 'extend' && context.includeSourceAudio ? ' (including source audio)' : ''}.`;
+    return `${context.modelName ?? 'This model'} supports at most ${context.maxReferenceAudios} Audio reference(s)${sourceAudioSlot ? ' (including source audio)' : ''}.`;
+  }
+  const effectiveTotalReferences = imageReferenceCount + sourceVideoCount + effectiveAudioCount;
+  if (context.maxTotalReferences !== undefined && effectiveTotalReferences > context.maxTotalReferences) {
+    return `${context.modelName ?? 'This model'} supports at most ${context.maxTotalReferences} reference(s) in total.`;
+  }
+  if (context.audioReferenceRequiresVisual && audioReferenceCount > 0 && imageReferenceCount === 0 && sourceVideoCount === 0) {
+    return `${context.modelName ?? 'This model'} requires at least one Image or Source video reference when using Audio references.`;
   }
   if ((context.task === 'edit' || context.task === 'extend') && sourceVideoCount !== 1) {
     return `Task "${context.task}" requires exactly one Source video reference.`;
+  }
+  if (context.onlySourceVideoReferences && intents.some((intent) => intent !== 'source_video')) {
+    return `${context.modelName ?? 'This model'} ${String(context.task ?? 'extend')} accepts only a single Source video reference.`;
+  }
+  if ((context.omniReferenceTaskType === 'edit' || context.omniReferenceTaskType === 'extend') && sourceVideoCount < 1) {
+    return `Reference task "${context.omniReferenceTaskType}" requires at least one Source video reference.`;
   }
   return null;
 }

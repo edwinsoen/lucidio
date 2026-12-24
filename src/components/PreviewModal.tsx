@@ -4,7 +4,7 @@ import type { Generation, ModelCatalog, Project, Scene } from '../types';
 import type { ResolveMediaUrl } from '../app/useMediaUrls';
 import { fmtDur, palStyle } from '../lib/data';
 import { generationFailureDetail, generationFailureLabel, generationProgressLabel, generationStatusLabel } from '../lib/generationMedia';
-import { displayCatalogValue, modelById, modelName, parameterLabel } from '../lib/modelCatalog';
+import { activeTaskRule, displayCatalogValue, modelById, modelName, parameterLabel } from '../lib/modelCatalog';
 import { useRecoveringMediaUrl } from '../lib/useRecoveringMediaUrl';
 
 export function PreviewModal({
@@ -102,18 +102,38 @@ export function PreviewModal({
         ? `${extTailSeconds}s tail + source audio`
         : `${extTailSeconds}s tail`)
     : null;
+  const omitted = new Set(
+    activeTaskRule(model, { mode: generation.type, params: generation.params ?? {} })?.omitParameters
+  );
+  if (generation.params?.omni_reference_task_type === 'edit' || generation.params?.omni_reference_task_type === 'extend') {
+    omitted.add('ratio');
+  }
+  const actualDuration = generation.media?.durationSeconds;
+  const badgeDurationSeconds = actualDuration !== undefined && actualDuration > 0
+    ? actualDuration
+    : (!omitted.has('duration') && generation.length > 0 ? generation.length : undefined);
+  const displayDurationParam = badgeDurationSeconds !== undefined
+    ? `${Math.round(badgeDurationSeconds)}s`
+    : omitted.has('duration')
+      ? 'Matches source'
+      : 'Auto';
   const params = [
     ['Model', model?.displayName ?? modelName(catalog, generation.modelId)],
     ['Type', generation.type === 'video' ? 'Video' : 'Image'],
-    ['Aspect ratio', generation.ratio],
-    ['Resolution', generation.res],
+    ['Aspect ratio', omitted.has('ratio') ? 'Matches source' : generation.ratio],
+    ['Resolution', omitted.has('resolution') ? 'Matches source' : generation.res],
     ...(generation.type === 'video'
-      ? [['Duration', `${generation.length}s`], ['Frame rate', `${generation.fps} fps`], ['Camera motion', generation.camera ? 'On' : 'Off'], ['Audio', generation.audio ? 'On' : 'Off']]
+      ? [
+        ['Duration', displayDurationParam],
+        ['Frame rate', `${generation.fps} fps`],
+        ['Camera motion', generation.camera ? 'On' : 'Off'],
+        ...(!omitted.has('generate_audio') ? [['Audio', generation.audio ? 'On' : 'Off']] : [])
+      ]
       : [['Guidance', String(generation.guidance)]]),
     ...generationParams,
     ...(extensionLabel ? [['Extension reference', extensionLabel]] : []),
     ['Status', generationStatusLabel(generation.status)],
-    ['Seed', `#${generation.seed || 'random'}`]
+    ...(!omitted.has('seed') ? [['Seed', `#${generation.seed || 'random'}`]] : [])
   ];
 
   return (
@@ -145,7 +165,7 @@ export function PreviewModal({
               )}
             </div>
           )}
-          {generation.type === 'video' && <span>{fmtDur(generation.media?.durationSeconds ?? generation.length)}</span>}
+          {generation.type === 'video' && <span>{badgeDurationSeconds !== undefined ? fmtDur(badgeDurationSeconds) : 'Auto'}</span>}
           <button className="preview-nav prev" disabled={!previousGenerationId} onClick={() => previousGenerationId && onNavigate(previousGenerationId)} aria-label="Previous generation">‹</button>
           <button className="preview-nav next" disabled={!nextGenerationId} onClick={() => nextGenerationId && onNavigate(nextGenerationId)} aria-label="Next generation">›</button>
         </div>
