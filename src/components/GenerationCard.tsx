@@ -6,6 +6,7 @@ import type { GalleryViewMode } from '../state/uiReducer';
 import { fmtDur, palStyle } from '../lib/data';
 import { generationFailureLabel, generationProgressLabel, generationStatusLabel, previewAssetRole } from '../lib/generationMedia';
 import { activeTaskRule, modelById, modelName } from '../lib/modelCatalog';
+import { formatCostUsd, isValidCost } from '../lib/usageMeter';
 import { useRecoveringMediaUrl } from '../lib/useRecoveringMediaUrl';
 
 interface GenerationCardProps {
@@ -206,14 +207,32 @@ export function GenerationCard({
     </div>
   );
 
+  const costUsd = generation.usage?.costUsd;
+  const costLabel = isValidCost(costUsd) ? formatCostUsd(costUsd) : null;
+  const isOpenRouter = generation.media?.providerTask?.provider === 'openrouter';
+  const upstreamCostUsd = generation.usage?.upstreamCostUsd;
+  const costTitle = costLabel
+    ? generation.usage?.isByok
+      ? isValidCost(upstreamCostUsd)
+        ? `${isOpenRouter ? 'OpenRouter fee' : 'Fee'}: ${costLabel} (BYOK · upstream est. ${formatCostUsd(upstreamCostUsd)})`
+        : `${isOpenRouter ? 'OpenRouter fee' : 'Fee'}: ${costLabel} (BYOK)`
+      : `${isOpenRouter ? 'OpenRouter actual cost' : 'Actual cost'}: ${costLabel}`
+    : undefined;
+
   const promptAndMeta = (
     <>
       <p>{generation.prompt}</p>
       <div className="meta">
         <span>{model?.displayName ?? modelName(catalog, generation.modelId)}{omitted.has('resolution') ? '' : ` · ${generation.res}`}</span>
-        {!isVideo && <b>{imageStatusLabel}</b>}
+        {!isVideo && (
+          <b>
+            {costLabel && <span className="meta-cost" title={costTitle}>{costLabel}</span>}
+            {costLabel ? ` · ${imageStatusLabel}` : imageStatusLabel}
+          </b>
+        )}
         {isVideo && (
           <b className="meta-icons">
+            {costLabel && <span className="meta-cost" title={costTitle}>{costLabel}</span>}
             <span title={generation.camera ? 'Camera motion on' : 'Camera motion off'}>
               <Orbit size={13} className={generation.camera ? 'enabled' : 'disabled'} aria-label={generation.camera ? 'Camera motion on' : 'Camera motion off'} />
             </span>

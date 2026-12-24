@@ -115,7 +115,8 @@ describe('OpenRouterVideoAdapter (/api/v1/videos)', () => {
     assert.equal(result.providerTask.provider, 'openrouter');
     assert.equal(result.providerTask.taskId, 'gen-vid-1789480874-Ab3dEf9hIjKlMnOpQrSt');
     assert.equal(result.providerTask.modelId, 'meta/muse-video-2');
-    assert.equal(result.usage, undefined);
+    assert.deepEqual(result.usage, { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.96 });
+    assert.equal(requests.some((req) => req.url.includes('/api/v1/generation?')), false, 'should not query /api/v1/generation when poll response already provides cost');
     assert.deepEqual(taskIds, ['gen-vid-1789480874-Ab3dEf9hIjKlMnOpQrSt']);
 
     const post = requests.find((req) => req.method === 'POST');
@@ -541,5 +542,144 @@ describe('OpenRouterVideoAdapter (/api/v1/videos)', () => {
       task: 'edit',
       input_references: [{ type: 'video_url', video_url: { url: 'https://tos.example.test/src.mp4' } }]
     });
+  });
+
+  it('falls back to GET /api/v1/generation?id=<generation_id> with retry when poll response omits usage.cost or BYOK upstream cost', async () => {
+    const seenUrls: string[] = [];
+    let genAttempts = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url === 'https://openrouter.example.test/api/v1/videos' && init?.method === 'POST') {
+        return jsonResponse({
+          id: 'gen-vid-cost-fallback',
+          polling_url: 'https://openrouter.example.test/api/v1/videos/gen-vid-cost-fallback',
+          status: 'pending'
+        }, 202);
+      }
+      if (url === 'https://openrouter.example.test/api/v1/videos/gen-vid-cost-fallback') {
+        return jsonResponse({
+          id: 'gen-vid-cost-fallback',
+          generation_id: 'gen-cost_lookup-42',
+          status: 'completed',
+          unsigned_urls: ['https://openrouter.example.test/api/v1/videos/gen-vid-cost-fallback/content?index=0'],
+          usage: { cost: 0, is_byok: true }
+        });
+      }
+      if (url === 'https://openrouter.example.test/api/v1/generation?id=gen-cost_lookup-42') {
+        genAttempts += 1;
+        if (genAttempts === 1) return jsonResponse({ error: { message: 'Temporary overload' } }, 503);
+        return jsonResponse({
+          data: {
+            id: 'gen-cost_lookup-42',
+            total_cost: 0.015,
+            is_byok: true,
+            upstream_inference_cost: 0.48
+          }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const adapter = new OpenRouterVideoAdapter(openRouterConfig, fetchImpl, {
+      pollIntervalMs: 1,
+      pollTimeoutMs: 500,
+      extractThumbnail: stubThumbnail,
+      retryPolicy: fastRetry,
+      pollRetryPolicy: fastRetry
+    });
+    const completed = await adapter.generateTask({
+      model: model('meta/muse-video-2'),
+      endpointId: 'meta/muse-video-2',
+      prompt: 'fallback cost test',
+      params: {},
+      references: []
+    });
+
+    assert.equal(genAttempts, 2);
+    assert.equal(completed.providerTask.generationId, 'gen-cost_lookup-42');
+    assert.deepEqual(completed.usage, {
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      costUsd: 0.015,
+      isByok: true,
+      upstreamCostUsd: 0.48
+    });
+    assert.equal(seenUrls.includes('https://openrouter.example.test/api/v1/generation?id=gen-cost_lookup-42'), true);
+  });
+
+  it('fetches generation usage via /api/v1/generation with fallback to /api/v1/videos, resolved generation_id, and transient error propagation', async () => {
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url === 'https://openrouter.example.test/api/v1/generation?id=gen-byok-1') {
+        return jsonResponse({
+          data: {
+            id: 'gen-byok-1',
+            total_cost: 0,
+            is_byok: true,
+            upstream_inference_cost: 0.32
+          }
+        });
+      }
+      if (url === 'https://openrouter.example.test/api/v1/generation?id=gen-vid-only-1') {
+        return jsonResponse({ error: { code: 404, message: 'Not found' } }, 404);
+      }
+      if (url === 'https://openrouter.example.test/api/v1/videos/gen-vid-only-1') {
+        return jsonResponse({
+          id: 'gen-vid-only-1',
+          status: 'completed',
+          usage: { cost: 1.2, is_byok: false }
+        });
+      }
+      if (url === 'https://openrouter.example.test/api/v1/generation?id=gen-vid-resolved-1') {
+        return jsonResponse({ error: { code: 404, message: 'Not found' } }, 404);
+      }
+      if (url === 'https://openrouter.example.test/api/v1/videos/gen-vid-resolved-1') {
+        return jsonResponse({
+          id: 'gen-vid-resolved-1',
+          generation_id: 'gen-canonical-99',
+          status: 'completed',
+          usage: { cost: null, is_byok: false }
+        });
+      }
+      if (url === 'https://openrouter.example.test/api/v1/generation?id=gen-canonical-99') {
+        return jsonResponse({
+          data: { id: 'gen-canonical-99', total_cost: 0.64, is_byok: false }
+        });
+      }
+      if (url === 'https://openrouter.example.test/api/v1/generation?id=gen-vid-neterr-1') {
+        return jsonResponse({ error: { code: 404, message: 'Not found' } }, 404);
+      }
+      if (url === 'https://openrouter.example.test/api/v1/videos/gen-vid-neterr-1') {
+        throw new TypeError('fetch failed');
+      }
+      return jsonResponse({ error: { code: 404, message: 'Not found' } }, 404);
+    };
+
+    const adapter = new OpenRouterVideoAdapter(openRouterConfig, fetchImpl);
+
+    const byok = await adapter.fetchGenerationUsage('gen-byok-1');
+    assert.deepEqual(byok, {
+      found: true,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, isByok: true, upstreamCostUsd: 0.32 }
+    });
+
+    const vidFallback = await adapter.fetchGenerationUsage('gen-vid-only-1');
+    assert.deepEqual(vidFallback, {
+      found: true,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 1.2 }
+    });
+
+    const resolvedFallback = await adapter.fetchGenerationUsage('gen-vid-resolved-1');
+    assert.deepEqual(resolvedFallback, {
+      found: true,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.64 }
+    });
+
+    await assert.rejects(adapter.fetchGenerationUsage('gen-vid-neterr-1'), /failed before HTTP response/);
+
+    const missing = await adapter.fetchGenerationUsage('gen-missing-99');
+    assert.deepEqual(missing, { found: false });
   });
 });
