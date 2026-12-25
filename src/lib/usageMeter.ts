@@ -467,6 +467,17 @@ export function isRecentForCostVerification(
   return Number.isFinite(referenceMs) && nowMs - referenceMs < RECENT_GENERATION_WINDOW_MS;
 }
 
+export function shouldSyncOpenRouterUsageRecord(
+  generation: Pick<Generation, 'status' | 'usage' | 'providerTask' | 'media' | 'recovery'>
+): boolean {
+  if (generation.status !== 'complete' && generation.status !== 'failed' && generation.status !== 'cancelled') return false;
+  const providerTask = resolveGenerationProviderTask(generation);
+  if (providerTask?.provider !== 'openrouter') return false;
+  if (!isValidCost(generation.usage?.costUsd)) return false;
+  const isUnsuccessful = generation.status === 'failed' || generation.status === 'cancelled';
+  return !isUnsuccessful || hasBillableUsage(generation.usage);
+}
+
 export function openRouterCostLookupIdForGeneration(
   generation: Pick<Generation, 'status' | 'usage' | 'providerTask' | 'media' | 'recovery' | 'createdAt'>,
   options: { nowMs?: number; terminatedAtMs?: number } = {}

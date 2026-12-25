@@ -125,8 +125,8 @@ export function createApp(deps: AppDependencies = {}) {
     taskId?: string;
     cancelProvider?: (taskId: string) => Promise<void>;
     fetchUsage?: ProviderUsageLookup;
-    cancelLookup?: Promise<GenerationUsage | undefined>;
   }>();
+  const pendingCancelLookups = new Map<string, Promise<GenerationUsage | undefined>>();
 
   app.use('/api', (req, res, next) => {
     const started = Date.now();
@@ -662,6 +662,13 @@ export function createApp(deps: AppDependencies = {}) {
 
   app.post('/api/generate/:jobId/cancel', async (req, res) => {
     const jobId = req.params.jobId;
+    const existingLookup = pendingCancelLookups.get(jobId);
+    if (existingLookup) {
+      const fetchedUsage = await existingLookup;
+      const job = jobs.cancel(jobId, fetchedUsage);
+      return res.json({ ok: true, jobId: job.id, status: job.status });
+    }
+
     const active = activeJobs.get(jobId);
     const existing = jobs.get(jobId);
     if (active) {
@@ -675,10 +682,8 @@ export function createApp(deps: AppDependencies = {}) {
       ?? (existing?.checkpoint?.modality === 'video' ? existing.checkpoint.completedTask.providerTask : undefined);
     const existingUsage = existing?.usage ?? existing?.checkpoint?.usage;
     const lookupId = existingProviderTask?.generationId ?? existingProviderTask?.taskId ?? active?.taskId;
-    let fetchedUsage: GenerationUsage | undefined;
-    if (active?.cancelLookup) {
-      fetchedUsage = await active.cancelLookup;
-    } else if (
+
+    if (
       active?.fetchUsage
       && lookupId
       && existing
@@ -690,10 +695,18 @@ export function createApp(deps: AppDependencies = {}) {
     ) {
       jobs.patch(jobId, { cancelled: true });
       const lookup = lookupProviderUsageBestEffort(active.fetchUsage, lookupId, logger, jobId, 2_500);
-      active.cancelLookup = lookup;
-      fetchedUsage = await lookup;
+      pendingCancelLookups.set(jobId, lookup);
+      try {
+        const fetchedUsage = await lookup;
+        const job = jobs.cancel(jobId, fetchedUsage);
+        return res.json({ ok: true, jobId: job.id, status: job.status });
+      } finally {
+        if (pendingCancelLookups.get(jobId) === lookup) {
+          pendingCancelLookups.delete(jobId);
+        }
+      }
     }
-    const job = jobs.cancel(jobId, fetchedUsage);
+    const job = jobs.cancel(jobId);
     res.json({ ok: true, jobId: job.id, status: job.status });
   });
 
@@ -870,6 +883,11 @@ export function createApp(deps: AppDependencies = {}) {
   return app;
 
   function resumePersistedJobs() {
+    for (const job of jobs.list()) {
+      if (job.cancelled && job.status !== 'cancelled' && job.status !== 'complete' && job.status !== 'failed') {
+        jobs.cancel(job.id);
+      }
+    }
     const pending = jobs.list().filter(
       (job) => !job.cancelled && (job.status === 'queued' || job.status === 'running' || job.status === 'uploading')
     );

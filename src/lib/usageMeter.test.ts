@@ -9,6 +9,7 @@ import {
   formatTokens,
   hasBillableUsage,
   openRouterCostLookupIdForGeneration,
+  shouldSyncOpenRouterUsageRecord,
   summarizeProviderQuotaPill,
   summarizeUsageRecords
 } from './usageMeter';
@@ -334,11 +335,66 @@ test('selects OpenRouter cost lookup IDs only for terminal jobs and verifies rec
   );
 });
 
-test('distinguishes billable failed usage from free $0 failures', () => {
+test('distinguishes billable failed usage from free $0 failures and gates usageMeter sync to terminal statuses', () => {
   assert.equal(hasBillableUsage(undefined), false);
   assert.equal(hasBillableUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 }), false);
   assert.equal(hasBillableUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.35 }), true);
   assert.equal(hasBillableUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, isByok: true, upstreamCostUsd: 0.2 }), true);
   assert.equal(hasBillableUsage({ inputTokens: 120, outputTokens: 0, totalTokens: 120 }), true);
+
+  const openRouterTask = {
+    provider: 'openrouter' as const,
+    taskId: 'gen-vid-sync-1',
+    modelId: 'meta/muse-video-2'
+  };
+  // Non-terminal uploading jobs must never write premature $0 (or intermediate) records into usageMeter.
+  assert.equal(
+    shouldSyncOpenRouterUsageRecord({
+      status: 'uploading',
+      providerTask: openRouterTask,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 }
+    }),
+    false
+  );
+  assert.equal(
+    shouldSyncOpenRouterUsageRecord({
+      status: 'uploading',
+      providerTask: openRouterTask,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.96 }
+    }),
+    false
+  );
+  assert.equal(
+    shouldSyncOpenRouterUsageRecord({
+      status: 'failed',
+      providerTask: openRouterTask,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 }
+    }),
+    false
+  );
+  assert.equal(
+    shouldSyncOpenRouterUsageRecord({
+      status: 'failed',
+      providerTask: openRouterTask,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.35 }
+    }),
+    true
+  );
+  assert.equal(
+    shouldSyncOpenRouterUsageRecord({
+      status: 'cancelled',
+      providerTask: openRouterTask,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.18 }
+    }),
+    true
+  );
+  assert.equal(
+    shouldSyncOpenRouterUsageRecord({
+      status: 'complete',
+      providerTask: openRouterTask,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 }
+    }),
+    true
+  );
 });
 

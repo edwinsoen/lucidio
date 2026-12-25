@@ -12,7 +12,8 @@ import {
   needsOpenRouterCostLookup,
   openRouterCostLookupIdForGeneration,
   recordUsage,
-  resolveGenerationProviderTask
+  resolveGenerationProviderTask,
+  shouldSyncOpenRouterUsageRecord
 } from '../lib/usageMeter';
 import { defaultReferenceIntent, referenceIntentOptions, resolveReferenceIntent, validateVideoReferenceCombination } from '../lib/referenceIntents';
 import { ClientHttpError } from '../lib/retry';
@@ -409,15 +410,9 @@ export function useGenerationJobs({
     if (!hydrated) return;
 
     for (const { generation } of genIndex.values()) {
-      const providerTask = resolveGenerationProviderTask(generation);
-      if (providerTask?.provider !== 'openrouter') continue;
-      const costUsd = generation.usage?.costUsd;
-      const isUnsuccessful = generation.status === 'failed' || generation.status === 'cancelled';
-      if (
-        isValidCost(costUsd)
-        && (!isUnsuccessful || hasBillableUsage(generation.usage))
-        && syncedCostByGeneration.current.get(generation.id) !== costUsd
-      ) {
+      if (!shouldSyncOpenRouterUsageRecord(generation)) continue;
+      const costUsd = generation.usage!.costUsd!;
+      if (syncedCostByGeneration.current.get(generation.id) !== costUsd) {
         syncedCostByGeneration.current.set(generation.id, costUsd);
         persistUsageRecord({
           jobId: generation.jobId ?? generation.id,

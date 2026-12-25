@@ -2138,6 +2138,13 @@ describe('generation routes', () => {
     try {
       const store1 = new JobStore({ persistPath, logger: testLogger });
       const orphanedQueued = store1.create({ modality: 'image', modelId: imageModel.id, keyPrefix: 'generations' });
+      const midCancelRunning = store1.create({
+        modality: 'video',
+        modelId: videoModel.id,
+        status: 'running',
+        cancelled: true,
+        providerTask: { provider: 'openrouter', taskId: 'gen-vid-mid-cancel', modelId: videoModel.id }
+      });
 
       const firstVideoAdapter: VideoGenerationAdapter = {
         async generate() { throw new Error('staged path should be used'); },
@@ -2214,7 +2221,7 @@ describe('generation routes', () => {
       assert(addr2 && typeof addr2 === 'object');
       const root2 = `http://127.0.0.1:${addr2.port}`;
 
-      type CompleteStatus = { status: string; retryable?: boolean; result?: { media?: { key: string; providerTask?: { taskId: string } } } };
+      type CompleteStatus = { status: string; retryable?: boolean; providerTask?: { taskId: string }; result?: { media?: { key: string; providerTask?: { taskId: string } } } };
       let finalStatus: CompleteStatus | null = null;
       for (let i = 0; i < 30; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 30));
@@ -2228,6 +2235,10 @@ describe('generation routes', () => {
       const queuedAfterRestart = await (await fetch(`${root2}/api/generate/${orphanedQueued.id}/status`)).json() as CompleteStatus;
       assert.equal(queuedAfterRestart.status, 'failed');
       assert.equal(queuedAfterRestart.retryable, false);
+
+      const midCancelAfterRestart = await (await fetch(`${root2}/api/generate/${midCancelRunning.id}/status`)).json() as CompleteStatus;
+      assert.equal(midCancelAfterRestart.status, 'cancelled');
+      assert.equal(midCancelAfterRestart.providerTask?.taskId, 'gen-vid-mid-cancel');
 
       await new Promise<void>((resolve, reject) => server2.close((error) => error ? reject(error) : resolve()));
     } finally {
@@ -3021,7 +3032,8 @@ describe('generation routes', () => {
       assert.equal(refreshStatus?.error, 'Video output removed by provider safety check');
       assert.equal(refreshStatus?.usage?.costUsd, 0.42);
 
-      // 4. Concurrent cancel requests deduplicate the usage lookup and attach cost before transitioning to cancelled.
+      // 4. Concurrent cancel requests (including one arriving after runner abort deletes activeJobs)
+      // deduplicate the usage lookup and keep SSE open until the terminal cancelled event includes usage.
       mode = 'cancel_inflight';
       const cancelAccepted = await (await fetch(`${root}/api/generate`, {
         method: 'POST',
@@ -3033,12 +3045,24 @@ describe('generation routes', () => {
         const running = await (await fetch(`${root}/api/generate/${cancelAccepted.jobId}/status`)).json() as StatusWithCost;
         if (running.providerTask?.taskId === 'gen-vid-cancel-lookup-1') break;
       }
-      const [cancelRes1, cancelRes2] = await Promise.all([
-        fetch(`${root}/api/generate/${cancelAccepted.jobId}/cancel`, { method: 'POST' }),
-        fetch(`${root}/api/generate/${cancelAccepted.jobId}/cancel`, { method: 'POST' })
-      ]);
+      const ssePromise = fetch(`${root}/api/generate/${cancelAccepted.jobId}/events`).then((res) => res.text());
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const cancelReq1 = fetch(`${root}/api/generate/${cancelAccepted.jobId}/cancel`, { method: 'POST' });
+      // Delay the second cancel slightly so the aborted runner settles and removes activeJobs while lookup is still in flight.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const cancelReq2 = fetch(`${root}/api/generate/${cancelAccepted.jobId}/cancel`, { method: 'POST' });
+      const [cancelRes1, cancelRes2, sseBody] = await Promise.all([cancelReq1, cancelReq2, ssePromise]);
       assert.equal(cancelRes1.status, 200);
       assert.equal(cancelRes2.status, 200);
+      const sseEvents = sseBody
+        .split('\n\n')
+        .map((block) => block.split('\n').find((line) => line.startsWith('data: '))?.slice(6))
+        .filter((line): line is string => Boolean(line))
+        .map((line) => JSON.parse(line) as StatusWithCost);
+      const terminalSseEvent = sseEvents.at(-1);
+      assert.equal(terminalSseEvent?.status, 'cancelled');
+      assert.equal(terminalSseEvent?.providerTask?.taskId, 'gen-vid-cancel-lookup-1');
+      assert.equal(terminalSseEvent?.usage?.costUsd, 0.18);
       const cancelStatus = await (await fetch(`${root}/api/generate/${cancelAccepted.jobId}/status`)).json() as StatusWithCost;
       assert.equal(cancelStatus?.status, 'cancelled');
       assert.equal(cancelStatus?.providerTask?.taskId, 'gen-vid-cancel-lookup-1');

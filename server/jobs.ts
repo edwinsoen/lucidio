@@ -305,12 +305,12 @@ export class JobStore {
     }
   }
 
-  private isExpiredForDisk(job: Pick<JobRecord, 'status' | 'retryable' | 'updatedAt'>, now: number): boolean {
+  private isExpiredForDisk(job: Pick<JobRecord, 'status' | 'retryable' | 'updatedAt' | 'cancelled'>, now: number): boolean {
     const updatedMs = Date.parse(job.updatedAt);
     if (!Number.isFinite(updatedMs)) return false;
     const age = now - updatedMs;
     if (job.status === 'failed' && job.retryable) return age > this.retryableRetentionMs;
-    if (job.status === 'complete' || job.status === 'failed' || job.status === 'cancelled') return age > this.terminalRetentionMs;
+    if (job.status === 'complete' || job.status === 'failed' || job.status === 'cancelled' || job.cancelled) return age > this.terminalRetentionMs;
     return false;
   }
 
