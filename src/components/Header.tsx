@@ -24,11 +24,18 @@ export function Header({ projects, activeProjectId, openProjectMenuId, projectMe
   const activeProject = projects.find((project) => project.id === activeProjectId) ?? null;
   useEffect(() => {
     if (!pickerOpen) return;
-    function handlePointer(event: MouseEvent) {
+    function handlePointer(event: PointerEvent) {
       if (pickerRef.current && !pickerRef.current.contains(event.target as Node)) setPickerOpen(false);
     }
-    window.addEventListener('mousedown', handlePointer);
-    return () => window.removeEventListener('mousedown', handlePointer);
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') setPickerOpen(false);
+    }
+    window.addEventListener('pointerdown', handlePointer);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointer);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
   }, [pickerOpen]);
   return (
     <header className="topbar">
