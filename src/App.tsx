@@ -3,8 +3,10 @@ import { Sidebar } from './components/Sidebar';
 import { StudioOverlays } from './app/StudioOverlays';
 import { WorkspaceView } from './app/WorkspaceView';
 import { useStudio } from './app/useStudio';
+import { useVisualViewport } from './app/useVisualViewport';
 
 function App() {
+  useVisualViewport();
   const studio = useStudio();
   const auth = studio.headerProps.auth;
 

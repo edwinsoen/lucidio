@@ -8,6 +8,7 @@ import { generationFailureDetail, generationFailureLabel, generationFailureMessa
 import { activeTaskRule, modelById, modelName } from '../lib/modelCatalog';
 import { formatCostUsd, isValidCost, resolveGenerationProviderTask } from '../lib/usageMeter';
 import { useRecoveringMediaUrl } from '../lib/useRecoveringMediaUrl';
+import { GenerationActionMenu } from './GenerationActionMenu';
 
 interface GenerationCardProps {
   catalog: ModelCatalog | null;
@@ -80,7 +81,13 @@ export function GenerationCard({
 
   const handleCardClick = (event: MouseEvent<HTMLElement>) => {
     event.stopPropagation();
-    if (isList && !confirming && !(event.target instanceof Element && event.target.closest('button'))) openPreview();
+    if (
+      isList
+      && !confirming
+      && !(event.target instanceof Element && event.target.closest('button, .gen-actions-overflow, .gen-action-popover'))
+    ) {
+      openPreview();
+    }
   };
 
   const handleCardKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -233,11 +240,25 @@ export function GenerationCard({
       : `${isOpenRouter ? 'OpenRouter actual cost' : 'Actual cost'}: ${costLabel}`
     : undefined;
 
+  const stateBadges = (generation.preferred || isRef) ? (
+    <span className="gen-mobile-badges">
+      {generation.preferred && (
+        <span className="gen-state-badge preferred" title="Favorited" aria-label="Favorited">
+          <Star size={11} fill="currentColor" aria-hidden="true" />
+        </span>
+      )}
+      {isRef && (
+        <span className="gen-state-badge ref" title="Selected as reference">REF</span>
+      )}
+    </span>
+  ) : null;
+
   const promptAndMeta = (
     <>
       <p>{generation.prompt}</p>
       <div className="meta">
         <span>{model?.displayName ?? modelName(catalog, generation.modelId)}{omitted.has('resolution') ? '' : ` · ${generation.res}`}</span>
+        {isList && stateBadges}
         {!isVideo && (
           <b>
             {costLabel && <span className="meta-cost" title={costTitle}>{costLabel}</span>}
@@ -270,20 +291,34 @@ export function GenerationCard({
   );
 
   const actions = (
-    <div className="gen-actions" onClick={(event) => event.stopPropagation()}>
-      <button className={generation.preferred ? 'active' : ''} type="button" title="Mark preferred" onClick={() => onTogglePreferred(sceneId, generation.id)}>
-        <Star size={15} fill={generation.preferred ? 'currentColor' : 'none'} />
-      </button>
-      <button className={isRef ? 'active ref' : 'ref'} type="button" disabled={!generation.media} title={generation.media ? 'Use as reference' : 'Only completed stored media can be references'} onClick={() => onToggleReference(generation.id)}>
-        REF
-      </button>
-      <button type="button" title="Download" disabled={!generation.media} onClick={() => onDownload(generation)}>
-        <Download size={15} />
-      </button>
-      <button type="button" title={generation.preferred ? 'Unfavorite to delete' : 'Delete'} disabled={generation.preferred} onClick={() => onAskDelete(generation.id)}>
-        <Trash2 size={15} />
-      </button>
-    </div>
+    <>
+      <div className="gen-actions" onClick={(event) => event.stopPropagation()}>
+        <button className={generation.preferred ? 'active' : ''} type="button" title="Mark preferred" aria-label={generation.preferred ? 'Unfavorite' : 'Favorite'} onClick={() => onTogglePreferred(sceneId, generation.id)}>
+          <Star size={15} fill={generation.preferred ? 'currentColor' : 'none'} aria-hidden="true" />
+        </button>
+        <button className={isRef ? 'active ref' : 'ref'} type="button" disabled={!generation.media} title={generation.media ? 'Use as reference' : 'Only completed stored media can be references'} onClick={() => onToggleReference(generation.id)}>
+          REF
+        </button>
+        <button type="button" title="Download" aria-label="Download" disabled={!generation.media} onClick={() => onDownload(generation)}>
+          <Download size={15} aria-hidden="true" />
+        </button>
+        <button type="button" title={generation.preferred ? 'Unfavorite to delete' : 'Delete'} aria-label={generation.preferred ? 'Unfavorite to delete' : 'Delete'} disabled={generation.preferred} onClick={() => onAskDelete(generation.id)}>
+          <Trash2 size={15} aria-hidden="true" />
+        </button>
+      </div>
+      <div className="gen-actions-overflow" onClick={(event) => event.stopPropagation()}>
+        {!isList && stateBadges}
+        <GenerationActionMenu
+          generation={generation}
+          sceneId={sceneId}
+          isRef={isRef}
+          onTogglePreferred={onTogglePreferred}
+          onToggleReference={onToggleReference}
+          onDownload={onDownload}
+          onAskDelete={onAskDelete}
+        />
+      </div>
+    </>
   );
 
   return (

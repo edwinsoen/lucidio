@@ -30,16 +30,16 @@ export function AuthControl({
 
   useEffect(() => {
     if (!open) return;
-    function handlePointer(event: MouseEvent) {
+    function handlePointer(event: PointerEvent) {
       if (ref.current && !ref.current.contains(event.target as Node)) setOpen(false);
     }
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') setOpen(false);
     }
-    window.addEventListener('mousedown', handlePointer);
+    window.addEventListener('pointerdown', handlePointer);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      window.removeEventListener('mousedown', handlePointer);
+      window.removeEventListener('pointerdown', handlePointer);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [open]);
