@@ -2704,4 +2704,85 @@ describe('generation routes', () => {
       else process.env.TEST_OPENROUTER_API_KEY = prevKey;
     }
   });
+
+  it('serves GET /api/providers/quotas with OpenRouter credits and budgets', async () => {
+    const prevKey = process.env.TEST_OPENROUTER_API_KEY;
+    process.env.TEST_OPENROUTER_API_KEY = 'test-openrouter-secret';
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url === 'https://openrouter.example.test/api/v1/key') {
+        return jsonResponse({
+          data: {
+            label: 'sk-or-v1-srv...123',
+            limit: 100,
+            limit_reset: 'weekly',
+            limit_remaining: 40,
+            usage: 60,
+            usage_daily: 5,
+            usage_weekly: 60,
+            usage_monthly: 60,
+            budgets: [
+              {
+                scope: 'workspace',
+                budget_id: 'ws-bud-1',
+                guardrail_id: null,
+                limit_usd: 80,
+                spend_usd: 55,
+                remaining_usd: 25,
+                reset_interval: 'monthly',
+                resets_at: '2027-01-01T00:00:00.000Z',
+                include_byok: false
+              }
+            ],
+            effective_budget: {
+              scope: 'workspace',
+              budget_id: 'ws-bud-1',
+              guardrail_id: null,
+              limit_usd: 80,
+              spend_usd: 55,
+              remaining_usd: 25,
+              reset_interval: 'monthly',
+              resets_at: '2027-01-01T00:00:00.000Z',
+              include_byok: false
+            }
+          }
+        });
+      }
+      if (url === 'https://openrouter.example.test/api/v1/credits') {
+        return jsonResponse({ data: { total_credits: 200, total_usage: 60 } });
+      }
+      return jsonResponse({ error: { message: 'Not found' } }, 404);
+    };
+
+    const app = createTestApp({
+      catalog,
+      config: testConfig({ includeOpenRouter: true }),
+      fetchImpl: mockFetch,
+      logger: testLogger,
+      retryPolicy: noRetryPolicy,
+      mediaRetryPolicy: noRetryPolicy
+    });
+    const tempServer = await new Promise<Server>((resolve) => {
+      const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+    });
+    const addr = tempServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    const url = `http://127.0.0.1:${addr.port}`;
+    try {
+      const res = await fetch(`${url}/api/providers/quotas`);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('cache-control'), 'no-store');
+      const body = await res.json() as { ok: boolean; providers: Array<{ provider: string; status: string; effectiveRemainingUsd?: number; credits?: { remaining: number } }> };
+      assert.equal(body.ok, true);
+      assert.equal(body.providers.length, 1);
+      assert.equal(body.providers[0].provider, 'openrouter');
+      assert.equal(body.providers[0].status, 'ok');
+      assert.equal(body.providers[0].credits?.remaining, 140);
+      assert.equal(body.providers[0].effectiveRemainingUsd, 25);
+    } finally {
+      await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
+      if (prevKey === undefined) delete process.env.TEST_OPENROUTER_API_KEY;
+      else process.env.TEST_OPENROUTER_API_KEY = prevKey;
+    }
+  });
 });
