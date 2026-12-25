@@ -24,6 +24,7 @@ export interface GeminiConfig {
 export interface OpenRouterConfig {
   baseUrl: string;
   apiKeyEnv: string;
+  managementApiKeyEnv?: string;
   siteUrl?: string;
   appName?: string;
 }
@@ -182,6 +183,7 @@ function validateOpenRouterProvider(openrouter: Record<string, unknown>): OpenRo
   return stripUndefined({
     baseUrl: trimTrailingSlash(stringValue(openrouter.baseUrl, 'providers.openrouter.baseUrl')),
     apiKeyEnv: stringValue(openrouter.apiKeyEnv, 'providers.openrouter.apiKeyEnv'),
+    managementApiKeyEnv: optionalString(openrouter.managementApiKeyEnv, 'providers.openrouter.managementApiKeyEnv'),
     siteUrl: optionalString(openrouter.siteUrl, 'providers.openrouter.siteUrl'),
     appName: optionalString(openrouter.appName, 'providers.openrouter.appName')
   });

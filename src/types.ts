@@ -216,6 +216,86 @@ export interface GenerationUsage {
   upstreamCostUsd?: number;
 }
 
+export type QuotaSeverity = 'ok' | 'warning' | 'blocked';
+
+export type QuotaScope =
+  | 'workspace'
+  | 'workspace_default_member'
+  | 'workspace_default_key'
+  | 'member'
+  | 'api_key'
+  | 'key_limit'
+  | 'free_tier'
+  | 'other';
+
+export type QuotaResetInterval = 'daily' | 'weekly' | 'monthly' | 'lifetime';
+
+export type QuotaUnit = 'usd' | 'requests' | 'tokens';
+
+export interface ProviderCreditBalance {
+  total: number;
+  used: number;
+  remaining: number;
+  status: QuotaSeverity;
+  grantTotal?: number;
+  grantRemaining?: number;
+}
+
+export interface ProviderQuotaCap {
+  id: string;
+  label: string;
+  scope: QuotaScope;
+  unit: QuotaUnit;
+  limit: number;
+  used: number;
+  remaining: number;
+  resetInterval?: QuotaResetInterval;
+  resetsAt?: string;
+  includeByok?: boolean;
+  isEffective?: boolean;
+  isAdvisory?: boolean;
+  status: QuotaSeverity;
+}
+
+export interface ProviderQuotaBlocker {
+  code: string;
+  severity: 'warning' | 'blocked';
+  message: string;
+  resetsAt?: string;
+}
+
+export interface ProviderKeySpend {
+  total: number;
+  daily?: number;
+  weekly?: number;
+  monthly?: number;
+  byokTotal?: number;
+}
+
+export interface ProviderQuotaSummary {
+  provider: ModelProvider;
+  displayName: string;
+  status: 'ok' | 'warning' | 'blocked' | 'error';
+  keyLabel?: string;
+  isFreeTier?: boolean;
+  expiresAt?: string;
+  credits?: ProviderCreditBalance;
+  creditsUnavailableReason?: string;
+  keySpend?: ProviderKeySpend;
+  effectiveRemainingUsd?: number;
+  effectiveLimitSource?: string;
+  quotas: ProviderQuotaCap[];
+  blockers: ProviderQuotaBlocker[];
+  notes?: string[];
+  error?: string;
+}
+
+export interface ProviderQuotasResponse {
+  ok: true;
+  fetchedAt: string;
+  providers: ProviderQuotaSummary[];
+}
+
 export interface GenerationReferenceSelection {
   generationId: string;
   intent: VideoReferenceIntent;

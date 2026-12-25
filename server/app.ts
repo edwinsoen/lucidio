@@ -17,6 +17,7 @@ import { GeminiImageAdapter } from './provider/geminiImageAdapter.js';
 import { GeminiVeoAdapter } from './provider/geminiVeoAdapter.js';
 import { GeminiOmniFlashAdapter } from './provider/geminiOmniFlashAdapter.js';
 import { isOpenRouterGenerationId, OpenRouterVideoAdapter } from './provider/openRouterVideoAdapter.js';
+import { fetchAllProviderQuotas, type ProviderQuotaFetcher } from './provider/providerQuotas.js';
 import { mergeProviderUsage } from './provider/usage.js';
 import type { ImageGenerationAdapter } from './provider/imageAdapter.js';
 import { VideoProviderError, type CompletedVideoTask, type VideoGenerationAdapter, type VideoReferenceInput } from './provider/videoAdapter.js';
@@ -64,6 +65,7 @@ export interface AppDependencies {
   config?: ProviderConfig;
   auth?: AuthOptions;
   fetchImpl?: typeof fetch;
+  providerQuotaFetchers?: readonly ProviderQuotaFetcher[];
   imageAdapter?: ImageGenerationAdapter;
   videoAdapter?: VideoGenerationAdapter;
   videoPreprocessor?: VideoPreprocessor;
@@ -733,6 +735,30 @@ export function createApp(deps: AppDependencies = {}) {
         res.status(502).json(apiError('OpenRouter usage lookup failed', error.publicMessage, 'upstream_error'));
         return;
       }
+      respondKnownError(res, error);
+    } finally {
+      res.off('close', abortOnClose);
+    }
+  });
+
+  app.get('/api/providers/quotas', async (_req, res) => {
+    const controller = new AbortController();
+    const abortOnClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    res.on('close', abortOnClose);
+    try {
+      const response = await fetchAllProviderQuotas(config(), {
+        fetchImpl: deps.fetchImpl ?? fetch,
+        signal: controller.signal,
+        ...(deps.mediaRetryPolicy ? { retryPolicy: deps.mediaRetryPolicy } : {}),
+        fetchers: deps.providerQuotaFetchers
+      });
+      if (controller.signal.aborted || res.writableEnded) return;
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(response);
+    } catch (error) {
+      if (controller.signal.aborted || res.writableEnded) return;
       respondKnownError(res, error);
     } finally {
       res.off('close', abortOnClose);

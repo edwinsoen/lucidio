@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { formatCostUsd, formatTokens, summarizeUsageRecords } from './usageMeter';
+import type { ProviderQuotaSummary } from '../types';
+import {
+  formatCostUsd,
+  formatQuotaAmount,
+  formatSignedUsd,
+  formatTimeUntil,
+  formatTokens,
+  summarizeProviderQuotaPill,
+  summarizeUsageRecords
+} from './usageMeter';
 
 test('formats small counts verbatim', () => {
   assert.equal(formatTokens(0), '0');
@@ -39,7 +48,32 @@ test('formats USD costs cleanly across sub-cent, cent, and dollar ranges', () =>
   assert.equal(formatCostUsd(10.48), '$10.48');
 });
 
-test('aggregates OpenRouter total cost separately from token-only providers and per model', () => {
+test('formats signed USD balances and quota amounts accurately', () => {
+  assert.equal(formatCostUsd(1e-7), '$0.00');
+  assert.equal(formatSignedUsd(0), '$0.00');
+  assert.equal(formatSignedUsd(-0), '$0.00');
+  assert.equal(formatSignedUsd(-1e-7), '$0.00');
+  assert.equal(formatSignedUsd(-0.00004), '-$0.0001');
+  assert.equal(formatSignedUsd(-0.42), '-$0.42');
+  assert.equal(formatSignedUsd(-12.5), '-$12.50');
+  assert.equal(formatSignedUsd(42.5), '$42.50');
+  assert.equal(formatQuotaAmount(12.5, 'usd'), '$12.50');
+  assert.equal(formatQuotaAmount(38, 'requests'), '38 req');
+  assert.equal(formatQuotaAmount(12_500, 'tokens'), '12.5k tok');
+  assert.equal(formatQuotaAmount(-1_500, 'tokens'), '-1.5k tok');
+});
+
+test('formats reset countdowns cleanly across days, hours, minutes, and elapsed times', () => {
+  const now = Date.parse('2026-12-25T00:00:00.000Z');
+  assert.equal(formatTimeUntil('2026-12-24T23:59:00.000Z', now), 'now');
+  assert.equal(formatTimeUntil('2026-12-25T00:00:30.000Z', now), '<1m');
+  assert.equal(formatTimeUntil('2026-12-25T00:25:00.000Z', now), '25m');
+  assert.equal(formatTimeUntil('2026-12-25T03:15:00.000Z', now), '3h 15m');
+  assert.equal(formatTimeUntil('2026-12-27T04:00:00.000Z', now), '2d 4h');
+  assert.equal(formatTimeUntil('not-a-date', now), null);
+});
+
+test('aggregates per-provider usage, total billed cost, OpenRouter cost, and per-model breakdowns', () => {
   const summary = summarizeUsageRecords([
     {
       jobId: 'job-1',
@@ -101,11 +135,122 @@ test('aggregates OpenRouter total cost separately from token-only providers and 
   assert.equal(summary.inputTokens, 150);
   assert.equal(summary.outputTokens, 4296);
   assert.equal(summary.totalTokens, 4446);
-  assert.equal(Math.round(summary.openRouterCostUsd * 100) / 100, 3.84);
-  assert.equal(summary.openRouterCount, 3);
+  assert.equal(Math.round(summary.totalCostUsd * 100) / 100, 13.83);
+  assert.equal(summary.billedCount, 4);
+
+  assert.equal(summary.providers.length, 3);
+  assert.equal(summary.providers[0].provider, 'gemini');
+  assert.equal(summary.providers[1].provider, 'openrouter');
+  assert.equal(Math.round(summary.providers[1].costUsd * 100) / 100, 3.84);
+  assert.equal(summary.providers[1].costCount, 3);
+  assert.equal(summary.providers[2].provider, 'byteplus');
+  assert.equal(summary.providers[2].costCount, 0);
 
   const muse = summary.models.find((item) => item.modelId === 'meta/muse-video-2');
   assert.ok(muse);
   assert.equal(Math.round(muse.costUsd * 100) / 100, 1.44);
   assert.equal(muse.costCount, 2);
+});
+
+test('summarizes header quota pill across single and multiple providers', () => {
+  const baseProvider = (overrides: Partial<ProviderQuotaSummary>): ProviderQuotaSummary => ({
+    provider: 'openrouter',
+    displayName: 'OpenRouter',
+    status: 'ok',
+    quotas: [],
+    blockers: [],
+    ...overrides
+  });
+
+  assert.equal(summarizeProviderQuotaPill([]), null);
+
+  const singleOk = summarizeProviderQuotaPill([
+    baseProvider({ effectiveRemainingUsd: 42.5, effectiveLimitSource: 'Account balance' })
+  ]);
+  assert.equal(singleOk?.status, 'ok');
+  assert.equal(singleOk?.primary, '$42.50');
+  assert.equal(singleOk?.secondary, 'OpenRouter left');
+
+  const singleWarning = summarizeProviderQuotaPill([
+    baseProvider({
+      status: 'warning',
+      effectiveRemainingUsd: 40,
+      blockers: [{ code: 'key_expiring_soon', severity: 'warning', message: 'OpenRouter API key expires soon.' }]
+    })
+  ]);
+  assert.equal(singleWarning?.status, 'warning');
+  assert.match(singleWarning?.title ?? '', /expires soon/i);
+
+  const singleBlockedZero = summarizeProviderQuotaPill([
+    baseProvider({
+      status: 'blocked',
+      effectiveRemainingUsd: 0,
+      blockers: [{ code: 'workspace_exhausted', severity: 'blocked', message: 'Workspace budget reached.' }]
+    })
+  ]);
+  assert.equal(singleBlockedZero?.status, 'blocked');
+  assert.equal(singleBlockedZero?.primary, '$0.00');
+  assert.equal(singleBlockedZero?.secondary, 'OpenRouter');
+
+  const singleBlockedPositive = summarizeProviderQuotaPill([
+    baseProvider({
+      status: 'blocked',
+      effectiveRemainingUsd: 90,
+      blockers: [{ code: 'key_expired', severity: 'blocked', message: 'OpenRouter API key has expired.' }]
+    })
+  ]);
+  assert.equal(singleBlockedPositive?.status, 'blocked');
+  assert.equal(singleBlockedPositive?.primary, 'Blocked');
+  assert.equal(singleBlockedPositive?.secondary, 'OpenRouter');
+
+  const multiOk = summarizeProviderQuotaPill([
+    baseProvider({ provider: 'openrouter', displayName: 'OpenRouter', effectiveRemainingUsd: 42.5 }),
+    baseProvider({ provider: 'byteplus', displayName: 'BytePlus', effectiveRemainingUsd: 17.5 })
+  ]);
+  assert.equal(multiOk?.status, 'ok');
+  assert.equal(multiOk?.primary, '$60.00');
+  assert.equal(multiOk?.secondary, '2 providers');
+
+  const multiOkMixedUnits = summarizeProviderQuotaPill([
+    baseProvider({ provider: 'openrouter', displayName: 'OpenRouter', effectiveRemainingUsd: 42.5 }),
+    baseProvider({ provider: 'gemini', displayName: 'Gemini', status: 'ok' })
+  ]);
+  assert.equal(multiOkMixedUnits?.status, 'ok');
+  assert.equal(multiOkMixedUnits?.primary, '$42.50');
+  assert.equal(multiOkMixedUnits?.secondary, 'OpenRouter left');
+
+  const multiWarnings = summarizeProviderQuotaPill([
+    baseProvider({
+      provider: 'openrouter',
+      displayName: 'OpenRouter',
+      status: 'warning',
+      effectiveRemainingUsd: 1.25,
+      blockers: [{ code: 'credits_low', severity: 'warning', message: 'Low credits.' }]
+    }),
+    baseProvider({
+      provider: 'byteplus',
+      displayName: 'BytePlus',
+      status: 'warning',
+      effectiveRemainingUsd: 0.8,
+      blockers: [{ code: 'credits_low', severity: 'warning', message: 'Low credits.' }]
+    })
+  ]);
+  assert.equal(multiWarnings?.status, 'warning');
+  assert.equal(multiWarnings?.primary, '2 quota warnings');
+  assert.equal(multiWarnings?.secondary, undefined);
+
+  const multiMixedBlocked = summarizeProviderQuotaPill([
+    baseProvider({ provider: 'openrouter', displayName: 'OpenRouter', status: 'blocked' }),
+    baseProvider({ provider: 'gemini', displayName: 'Gemini', status: 'ok', effectiveRemainingUsd: 50 })
+  ]);
+  assert.equal(multiMixedBlocked?.status, 'blocked');
+  assert.equal(multiMixedBlocked?.primary, 'Blocked');
+  assert.equal(multiMixedBlocked?.secondary, 'OpenRouter');
+
+  const multiMixedError = summarizeProviderQuotaPill([
+    baseProvider({ provider: 'openrouter', displayName: 'OpenRouter', status: 'ok', effectiveRemainingUsd: 25 }),
+    baseProvider({ provider: 'gemini', displayName: 'Gemini', status: 'error', error: 'Down' })
+  ]);
+  assert.equal(multiMixedError?.status, 'warning');
+  assert.equal(multiMixedError?.primary, '1/2');
 });

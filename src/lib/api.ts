@@ -10,6 +10,7 @@ import type {
   ModelsResponse,
   PostGenerationStage,
   PresignAssetRole,
+  ProviderQuotasResponse,
   ReferenceMedia,
   StoredMediaAsset
 } from '../types';
@@ -129,6 +130,9 @@ export const api = {
   },
   openRouterGenerationUsage(generationId: string) {
     return jsonFetch<OpenRouterGenerationUsageResponse>(`/api/openrouter/generations/${encodeURIComponent(generationId)}/usage`);
+  },
+  providerQuotas(signal?: AbortSignal) {
+    return jsonFetch<ProviderQuotasResponse>('/api/providers/quotas', signal ? { signal } : undefined);
   },
   presign(payload: { key: string; purpose: 'preview' | 'download'; filename?: string; contentType?: string; assetRole?: PresignAssetRole }) {
     return jsonFetch<PresignResponse>('/api/media/presign', { method: 'POST', body: JSON.stringify(payload) });

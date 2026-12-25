@@ -1,4 +1,4 @@
-import type { ModelProvider, OutputMode } from '../types';
+import type { ModelProvider, OutputMode, ProviderQuotaSummary, QuotaUnit } from '../types';
 import { listUsageRecords, saveUsageRecord } from './idb';
 
 export interface UsageRecord {
@@ -24,18 +24,42 @@ export interface ModelUsageSummary {
   count: number;
 }
 
+export interface ProviderUsageSummary {
+  provider: ModelProvider;
+  totalTokens: number;
+  costUsd: number;
+  costCount: number;
+  count: number;
+}
+
 export interface UsageSummary {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
-  openRouterCostUsd: number;
-  openRouterCount: number;
+  totalCostUsd: number;
+  billedCount: number;
   count: number;
+  providers: ProviderUsageSummary[];
   models: ModelUsageSummary[];
+}
+
+export interface ProviderQuotaPillSummary {
+  status: ProviderQuotaSummary['status'];
+  primary: string;
+  secondary?: string;
+  title: string;
 }
 
 export function isValidCost(value: number | undefined): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+export function providerDisplayName(provider: ModelProvider): string {
+  switch (provider) {
+    case 'openrouter': return 'OpenRouter';
+    case 'gemini': return 'Gemini';
+    case 'byteplus': return 'BytePlus';
+  }
 }
 
 // Client-side usage metering. Each completed generation is persisted to IndexedDB
@@ -48,16 +72,26 @@ let loadPromise: Promise<void> | null = null;
 let snapshot: UsageSummary = emptySummary();
 
 function emptySummary(): UsageSummary {
-  return { inputTokens: 0, outputTokens: 0, totalTokens: 0, openRouterCostUsd: 0, openRouterCount: 0, count: 0, models: [] };
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    totalCostUsd: 0,
+    billedCount: 0,
+    count: 0,
+    providers: [],
+    models: []
+  };
 }
 
 export function summarizeUsageRecords(items: Iterable<UsageRecord>): UsageSummary {
   const byModel = new Map<string, ModelUsageSummary>();
+  const byProvider = new Map<ModelProvider, ProviderUsageSummary>();
   let inputTokens = 0;
   let outputTokens = 0;
   let totalTokens = 0;
-  let openRouterCostUsd = 0;
-  let openRouterCount = 0;
+  let totalCostUsd = 0;
+  let billedCount = 0;
   let count = 0;
 
   for (const record of items) {
@@ -79,16 +113,35 @@ export function summarizeUsageRecords(items: Iterable<UsageRecord>): UsageSummar
     existing.inputTokens += record.inputTokens;
     existing.outputTokens += record.outputTokens;
     existing.totalTokens += record.totalTokens;
-    if (isValidCost(record.costUsd)) {
-      existing.costUsd += record.costUsd;
+
+    const validCost = isValidCost(record.costUsd);
+    const resolvedProvider: ModelProvider | undefined = record.provider ?? (validCost ? 'openrouter' : undefined);
+
+    if (validCost) {
+      existing.costUsd += record.costUsd!;
       existing.costCount += 1;
-      if (record.provider === undefined || record.provider === 'openrouter') {
-        openRouterCostUsd += record.costUsd;
-        openRouterCount += 1;
-      }
+      totalCostUsd += record.costUsd!;
+      billedCount += 1;
     }
     existing.count += 1;
     byModel.set(record.modelId, existing);
+
+    if (resolvedProvider) {
+      const prov = byProvider.get(resolvedProvider) ?? {
+        provider: resolvedProvider,
+        totalTokens: 0,
+        costUsd: 0,
+        costCount: 0,
+        count: 0
+      };
+      prov.totalTokens += record.totalTokens;
+      if (validCost) {
+        prov.costUsd += record.costUsd!;
+        prov.costCount += 1;
+      }
+      prov.count += 1;
+      byProvider.set(resolvedProvider, prov);
+    }
   }
 
   const models = [...byModel.values()].sort((a, b) => {
@@ -96,7 +149,23 @@ export function summarizeUsageRecords(items: Iterable<UsageRecord>): UsageSummar
     if (b.totalTokens !== a.totalTokens) return b.totalTokens - a.totalTokens;
     return b.count - a.count;
   });
-  return { inputTokens, outputTokens, totalTokens, openRouterCostUsd, openRouterCount, count, models };
+
+  const providers = [...byProvider.values()].sort((a, b) => {
+    if (b.costUsd !== a.costUsd) return b.costUsd - a.costUsd;
+    if (b.totalTokens !== a.totalTokens) return b.totalTokens - a.totalTokens;
+    return b.count - a.count;
+  });
+
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    totalCostUsd,
+    billedCount,
+    count,
+    providers,
+    models
+  };
 }
 
 function recompute(): void {
@@ -196,10 +265,166 @@ export function formatTokens(value: number): string {
 export function formatCostUsd(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '$0.00';
   const clean = Math.round(value * 1_000_000) / 1_000_000;
+  if (clean === 0) return '$0.00';
   if (clean < 0.0001) return '<$0.0001';
   const rounded4 = Math.round(clean * 10_000) / 10_000;
   if (rounded4 < 1) {
     return `$${rounded4.toFixed(4).replace(/(\.\d{2,}?)0+$/, '$1')}`;
   }
   return `$${rounded4.toFixed(2)}`;
+}
+
+export function formatSignedUsd(value: number): string {
+  if (!Number.isFinite(value)) return '$0.00';
+  const clean = Math.round(value * 1_000_000) / 1_000_000;
+  if (clean === 0) return '$0.00';
+  if (clean < 0) {
+    const abs = Math.abs(clean);
+    return abs < 0.0001 ? '-$0.0001' : `-${formatCostUsd(abs)}`;
+  }
+  return formatCostUsd(clean);
+}
+
+export function formatQuotaAmount(value: number, unit: QuotaUnit): string {
+  switch (unit) {
+    case 'usd': return formatSignedUsd(value);
+    case 'requests': return `${Math.round(value).toLocaleString('en-US')} req`;
+    case 'tokens': return value < 0 ? `-${formatTokens(Math.abs(value))} tok` : `${formatTokens(value)} tok`;
+  }
+}
+
+export function formatTimeUntil(isoTimestamp: string, nowMs = Date.now()): string | null {
+  const targetMs = Date.parse(isoTimestamp);
+  if (!Number.isFinite(targetMs)) return null;
+  if (targetMs <= nowMs) return 'now';
+
+  const totalMinutes = Math.floor((targetMs - nowMs) / 60_000);
+  if (totalMinutes <= 0) return '<1m';
+
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  return `${minutes}m`;
+}
+
+export function summarizeProviderQuotaPill(providers: readonly ProviderQuotaSummary[]): ProviderQuotaPillSummary | null {
+  if (providers.length === 0) return null;
+
+  if (providers.length === 1) {
+    const provider = providers[0];
+    if (provider.status === 'blocked') {
+      const blockerText = provider.blockers.find((item) => item.severity === 'blocked')?.message ?? 'Quota or credit limit reached.';
+      const showZeroOrNegative = provider.effectiveRemainingUsd !== undefined && provider.effectiveRemainingUsd <= 0;
+      return {
+        status: 'blocked',
+        primary: showZeroOrNegative ? formatSignedUsd(provider.effectiveRemainingUsd!) : 'Blocked',
+        secondary: provider.displayName,
+        title: `${provider.displayName}: ${blockerText}`
+      };
+    }
+    if (provider.status === 'error') {
+      return {
+        status: 'error',
+        primary: 'Unavailable',
+        secondary: provider.displayName,
+        title: `${provider.displayName}: ${provider.error ?? 'Unable to check credits and quotas.'}`
+      };
+    }
+    const warningNote = provider.status === 'warning' && provider.blockers[0]?.message
+      ? ` · ${provider.blockers[0].message}`
+      : '';
+    if (provider.effectiveRemainingUsd !== undefined) {
+      const source = provider.effectiveLimitSource ? ` (${provider.effectiveLimitSource})` : '';
+      return {
+        status: provider.status,
+        primary: formatSignedUsd(provider.effectiveRemainingUsd),
+        secondary: `${provider.displayName} left`,
+        title: `${provider.displayName}: ${formatSignedUsd(provider.effectiveRemainingUsd)} available${source}${warningNote}`
+      };
+    }
+    if (provider.keySpend) {
+      return {
+        status: provider.status,
+        primary: formatCostUsd(provider.keySpend.total),
+        secondary: `${provider.displayName} key`,
+        title: `${provider.displayName}: ${formatCostUsd(provider.keySpend.total)} key spend${warningNote}${provider.creditsUnavailableReason ? ` · ${provider.creditsUnavailableReason}` : ''}`
+      };
+    }
+    return {
+      status: provider.status,
+      primary: provider.displayName,
+      secondary: provider.status === 'warning' ? 'warning' : 'active',
+      title: `${provider.displayName} quota status${warningNote}`
+    };
+  }
+
+  const blocked = providers.filter((item) => item.status === 'blocked');
+  if (blocked.length > 0) {
+    const names = blocked.map((item) => item.displayName).join(', ');
+    return {
+      status: 'blocked',
+      primary: blocked.length === 1 ? 'Blocked' : `${blocked.length} blocked`,
+      secondary: blocked.length === 1 ? blocked[0].displayName : 'providers',
+      title: `Blocked provider quotas: ${names}`
+    };
+  }
+
+  const warnings = providers.filter((item) => item.status === 'warning');
+  if (warnings.length > 0) {
+    const first = warnings[0];
+    if (warnings.length === 1 && first.effectiveRemainingUsd !== undefined) {
+      return {
+        status: 'warning',
+        primary: formatSignedUsd(first.effectiveRemainingUsd),
+        secondary: `${first.displayName} warning`,
+        title: `${first.displayName}: ${first.blockers[0]?.message ?? 'Quota warning'}`
+      };
+    }
+    return {
+      status: 'warning',
+      primary: `${warnings.length} quota ${warnings.length === 1 ? 'warning' : 'warnings'}`,
+      title: `Quota warnings: ${warnings.map((item) => item.displayName).join(', ')}`
+    };
+  }
+
+  const errors = providers.filter((item) => item.status === 'error');
+  const withRemaining = providers.filter((item) => item.effectiveRemainingUsd !== undefined);
+  if (errors.length === 0 && withRemaining.length > 0) {
+    const allTitle = providers
+      .map((item) => `${item.displayName}: ${item.effectiveRemainingUsd !== undefined ? formatSignedUsd(item.effectiveRemainingUsd) : item.status}`)
+      .join(' · ');
+    if (withRemaining.length === 1) {
+      return {
+        status: 'ok',
+        primary: formatSignedUsd(withRemaining[0].effectiveRemainingUsd!),
+        secondary: `${withRemaining[0].displayName} left`,
+        title: allTitle
+      };
+    }
+    const totalRemaining = withRemaining.reduce((sum, item) => sum + (item.effectiveRemainingUsd ?? 0), 0);
+    return {
+      status: 'ok',
+      primary: formatSignedUsd(totalRemaining),
+      secondary: `${withRemaining.length} providers`,
+      title: allTitle
+    };
+  }
+
+  if (errors.length === providers.length) {
+    return {
+      status: 'error',
+      primary: 'Unavailable',
+      secondary: 'quotas',
+      title: 'Unable to check provider credits and quotas.'
+    };
+  }
+
+  return {
+    status: errors.length > 0 ? 'warning' : 'ok',
+    primary: `${providers.length - errors.length}/${providers.length}`,
+    secondary: 'providers',
+    title: providers.map((item) => `${item.displayName}: ${item.effectiveRemainingUsd !== undefined ? formatSignedUsd(item.effectiveRemainingUsd) : item.status}`).join(' · ')
+  };
 }

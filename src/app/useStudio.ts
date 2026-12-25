@@ -12,6 +12,7 @@ import { initialUiState, uiReducer } from '../state/uiReducer';
 import { useAuth } from './useAuth';
 import { useGenerationJobs } from './useGenerationJobs';
 import { useMediaUrls } from './useMediaUrls';
+import { useProviderQuotas } from './useProviderQuotas';
 import { useStudioBootstrap } from './useStudioBootstrap';
 import { api } from '../lib/api';
 
@@ -28,6 +29,10 @@ export function useStudio() {
   const [state, dispatchStudio] = useReducer(studioReducer, undefined, buildDefaultState);
   const [ui, dispatchUi] = useReducer(uiReducer, initialUiState);
   const auth = useAuth();
+  const providerQuotas = useProviderQuotas({
+    isAuthorized: auth.isAuthorized,
+    onAuthFailure: auth.handleAuthFailure
+  });
   const modelCatalog = useStudioBootstrap({
     state,
     hydrated: ui.hydrated,
@@ -235,6 +240,7 @@ export function useStudio() {
       projectMenuAnchor: ui.projectMenuAnchor,
       catalog: modelCatalog,
       auth,
+      providerQuotas,
       onSelectProject: (projectId: string) => dispatchUserStudio({ type: 'set-active-project', projectId }),
       onToggleProjectMenu: (projectId: string, anchor: { top: number; right: number }) => dispatchUi({ type: 'toggle-project-menu', projectId, anchor }),
       onRequestDeleteProject: (projectId: string) => dispatchUi({ type: 'request-delete-project', projectId }),

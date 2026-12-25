@@ -10,6 +10,8 @@ providers:
   openrouter:
     baseUrl: https://openrouter.ai
     apiKeyEnv: OPENROUTER_API_KEY
+    # Optional: fallback key for GET /api/v1/credits when apiKeyEnv is a non-admin org key.
+    # managementApiKeyEnv: OPENROUTER_MANAGEMENT_API_KEY
   gemini:
     baseUrl: https://generativelanguage.googleapis.com
     apiKeyEnv: GEMINI_API_KEY
