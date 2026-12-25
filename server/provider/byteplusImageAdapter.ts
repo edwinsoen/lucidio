@@ -9,7 +9,8 @@ import {
   withRetry,
   type RetryPolicy
 } from '../retry.js';
-import type { CompletedImageTask, ImageGenerationAdapter, ImageGenerationInput, ImageGenerationResult } from './imageAdapter.js';
+import { ImageProviderError, type CompletedImageTask, type ImageGenerationAdapter, type ImageGenerationInput, type ImageGenerationResult } from './imageAdapter.js';
+import { redactProviderSecrets, sanitizeProviderErrorMessage } from './providerError.js';
 import { normalizeProviderUsage } from './usage.js';
 
 interface BytePlusImageResponse {
@@ -86,11 +87,18 @@ export class BytePlusImageAdapter implements ImageGenerationAdapter {
     const text = await response.text();
     let parsed: BytePlusImageResponse | null = null;
     try { parsed = text ? JSON.parse(text) as BytePlusImageResponse : null; } catch { parsed = null; }
-    if (!response.ok) throw new Error(safeProviderError(response.status, parsed));
-
     const usage = normalizeProviderUsage(parsed?.usage);
+    if (!response.ok) {
+      throw new ImageProviderError(safeProviderError(response.status, parsed), { usage });
+    }
+
     const first = parsed?.data?.[0];
-    if (!first) throw new Error('BytePlus image response did not contain image data.');
+    if (!first) {
+      if (parsed?.error?.message) {
+        throw new ImageProviderError(sanitizeProviderErrorMessage(parsed.error.message, 'Image generation failed.'), { usage });
+      }
+      throw new Error('BytePlus image response did not contain image data.');
+    }
     if (first.b64_json) {
       return {
         imageSource: {
@@ -157,10 +165,10 @@ export class BytePlusImageAdapter implements ImageGenerationAdapter {
 
 function safeProviderError(status: number, parsed: BytePlusImageResponse | null): string {
   const message = parsed?.error?.message || `BytePlus image generation failed (${status}).`;
-  return message.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').slice(0, 300);
+  return sanitizeProviderErrorMessage(message, 'Image generation failed.');
 }
 function safeNetworkError(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').slice(0, 300);
+  return redactProviderSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
 }
 function stripDataUrlPrefix(value: string): string { return value.includes(',') ? value.split(',').at(-1) ?? '' : value; }
 function contentTypeFromDataUrl(value: string): string | undefined { return value.match(/^data:([^;]+);base64,/)?.[1]; }

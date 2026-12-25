@@ -117,15 +117,27 @@ export function generationFailureDetail(generation: Pick<Generation, 'type' | 'e
   return sanitizeGenerationErrorDetail(generation.error) || generationFailureLabel(generation);
 }
 
+/**
+ * Returns the provider/stage error message when it provides detail beyond the
+ * generic failure heading (e.g. "Failed to generate video"), or an empty string.
+ */
+export function generationFailureMessage(generation: Pick<Generation, 'type' | 'error' | 'retryable' | 'failedStage'>): string {
+  const detail = sanitizeGenerationErrorDetail(generation.error);
+  if (!detail) return '';
+  const label = generationFailureLabel(generation);
+  return detail.toLowerCase() === label.toLowerCase() ? '' : detail;
+}
+
 export function sanitizeGenerationErrorDetail(error: string | undefined): string {
   if (!error?.trim()) return '';
   return error
     .trim()
     .replace(/^Error:\s*/i, '')
-    .replace(/^BytePlus\s+video\s+task\s+failed:\s*/i, '')
+    .replace(/^BytePlus\s+(?:video|image)\s+(?:task|generation)\s+failed:\s*/i, '')
+    .replace(/^OpenRouter\s+video\s+(?:task|job)\s+failed:\s*/i, '')
     .replace(/^Failed to generate (?:image|video)$/i, '')
-    .replace(/\b(?:request|trace|task|job|log|event|session)[\s_-]*id\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:-]*["']?/gi, '')
-    .replace(/\b(?:requestId|traceId|taskId|jobId|logId|eventId|sessionId)\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:-]*["']?/gi, '')
+    .replace(/\b(?:request|trace|task|job|log|event|session|generation|operation|interaction)[\s_-]*id\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:/-]*["']?/gi, '')
+    .replace(/\b(?:requestId|traceId|taskId|jobId|logId|eventId|sessionId|generationId|operationId|interactionId)\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:/-]*["']?/gi, '')
     .replace(/\(\s*\)/g, '')
     .replace(/\[\s*\]/g, '')
     .replace(/\s+([,.;:])/g, '$1')

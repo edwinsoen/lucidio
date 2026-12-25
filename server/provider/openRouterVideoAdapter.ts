@@ -12,7 +12,8 @@ import {
   withRetry,
   type RetryPolicy
 } from '../retry.js';
-import { mergeProviderUsage, normalizeProviderUsage } from './usage.js';
+import { redactProviderSecrets, sanitizeProviderErrorMessage } from './providerError.js';
+import { mergeProviderUsage, needsUsageCostLookup, normalizeProviderUsage } from './usage.js';
 import {
   VideoProviderError,
   type CompletedVideoTask,
@@ -27,10 +28,6 @@ const OPENROUTER_GENERATION_ID_RE = /^gen-[0-9A-Za-z_-]+$/;
 
 export function isOpenRouterGenerationId(value: string): boolean {
   return value.length <= 128 && OPENROUTER_GENERATION_ID_RE.test(value);
-}
-
-function needsUsageEnrichment(usage: GenerationUsage | undefined): boolean {
-  return usage?.costUsd === undefined || Boolean(usage.isByok && usage.upstreamCostUsd === undefined);
 }
 
 export interface OpenRouterVideoAdapterOptions {
@@ -114,9 +111,13 @@ export class OpenRouterVideoAdapter implements VideoGenerationAdapter {
     this.rememberPollingUrl(taskId, pollingUrl);
     input.onTaskCreated?.(taskId);
 
+    if (isFailureStatus(createSnapshot.status)) {
+      throw await this.buildFailureError(taskId, input.model.id, createSnapshot, input.signal);
+    }
+
     const finalSnapshot = isSuccessfulStatus(createSnapshot.status) && this.pickDownloadUrl(taskId, createSnapshot)
       ? createSnapshot
-      : await this.pollJob(taskId, pollingUrl, input.signal);
+      : await this.pollJob(taskId, input.model.id, pollingUrl, input.signal);
 
     const enrichedSnapshot = await this.enrichSnapshotUsage(taskId, finalSnapshot, input.signal);
     return this.completedTaskFromSnapshot(taskId, input.model.id, enrichedSnapshot);
@@ -130,10 +131,10 @@ export class OpenRouterVideoAdapter implements VideoGenerationAdapter {
       isRetryable: (error) => isTransientError(error, signal)
     });
     if (isFailureStatus(snapshot.status)) {
-      throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage || snapshot.status || 'unknown failure'));
+      throw await this.buildFailureError(taskId, modelId, snapshot, signal);
     }
     if (!isSuccessfulStatus(snapshot.status)) {
-      throw new Error(`OpenRouter video job ${taskId} is not complete (status: ${redact(snapshot.status || 'unknown')}).`);
+      throw new Error(`OpenRouter video job ${taskId} is not complete (status: ${redactProviderSecrets(snapshot.status || 'unknown')}).`);
     }
     const enrichedSnapshot = await this.enrichSnapshotUsage(taskId, snapshot, signal);
     return this.completedTaskFromSnapshot(taskId, modelId, enrichedSnapshot);
@@ -149,18 +150,20 @@ export class OpenRouterVideoAdapter implements VideoGenerationAdapter {
     signal?: AbortSignal
   ): Promise<{ found: boolean; usage?: GenerationUsage }> {
     const genLookup = await this.queryGenerationEndpoint(generationId, signal);
-    if (genLookup.found && !needsUsageEnrichment(genLookup.usage)) {
+    const isVideoJobId = generationId.startsWith('gen-vid-');
+    if (genLookup.found && !needsUsageCostLookup(genLookup.usage, { verifyZeroCost: isVideoJobId })) {
       return genLookup;
     }
-    if (generationId.startsWith('gen-vid-')) {
+    if (isVideoJobId) {
       try {
-        const snapshot = await this.retrieveJob(this.defaultPollingUrl(generationId), signal);
+        const pollingUrl = this.pollingUrlByTaskId.get(generationId) ?? this.defaultPollingUrl(generationId);
+        const snapshot = await this.retrieveJob(pollingUrl, signal);
         let merged = mergeProviderUsage(genLookup.usage, snapshot.usage);
         if (
           snapshot.generationId
           && snapshot.generationId !== generationId
           && isOpenRouterGenerationId(snapshot.generationId)
-          && needsUsageEnrichment(merged)
+          && needsUsageCostLookup(merged, { verifyZeroCost: true })
         ) {
           const byResolvedId = await this.queryGenerationEndpoint(snapshot.generationId, signal);
           if (byResolvedId.found && byResolvedId.usage) {
@@ -205,8 +208,28 @@ export class OpenRouterVideoAdapter implements VideoGenerationAdapter {
     return { bytes: thumbnail.bytes, contentType: thumbnail.contentType, width: thumbnail.width, height: thumbnail.height };
   }
 
-  private async enrichSnapshotUsage(taskId: string, snapshot: JobSnapshot, signal?: AbortSignal): Promise<JobSnapshot> {
-    if (!needsUsageEnrichment(snapshot.usage)) return snapshot;
+  private async buildFailureError(
+    taskId: string,
+    modelId: string,
+    snapshot: JobSnapshot,
+    signal?: AbortSignal
+  ): Promise<VideoProviderError> {
+    const enriched = await this.enrichSnapshotUsage(taskId, snapshot, signal, { verifyZeroCost: true });
+    const message = sanitizeProviderErrorMessage(enriched.errorMessage || enriched.status || 'unknown failure', 'Video generation failed.');
+    return new VideoProviderError(message, {
+      usage: enriched.usage,
+      providerTask: this.providerTaskFromSnapshot(taskId, modelId, enriched),
+      usageChecked: true
+    });
+  }
+
+  private async enrichSnapshotUsage(
+    taskId: string,
+    snapshot: JobSnapshot,
+    signal?: AbortSignal,
+    options: { verifyZeroCost?: boolean } = {}
+  ): Promise<JobSnapshot> {
+    if (!needsUsageCostLookup(snapshot.usage, options)) return snapshot;
     const lookupId = [snapshot.generationId, taskId].find((id): id is string => Boolean(id && isOpenRouterGenerationId(id)));
     if (!lookupId) return snapshot;
     try {
@@ -218,7 +241,7 @@ export class OpenRouterVideoAdapter implements VideoGenerationAdapter {
       if (!result.found || !result.usage) return snapshot;
       return { ...snapshot, usage: mergeProviderUsage(result.usage, snapshot.usage) };
     } catch {
-      // Cost lookup is best-effort and must never fail a completed video generation.
+      // Cost lookup is best-effort and must never mask the generation outcome.
       return snapshot;
     }
   }
@@ -239,15 +262,24 @@ export class OpenRouterVideoAdapter implements VideoGenerationAdapter {
     return { found: true, usage: normalizeProviderUsage(data) };
   }
 
-  private completedTaskFromSnapshot(taskId: string, modelId: string, snapshot: JobSnapshot): CompletedVideoTask {
-    const downloadUrl = this.pickDownloadUrl(taskId, snapshot) ?? this.defaultContentUrl(taskId);
-    const providerTask: GenerationProviderTask = {
+  private providerTaskFromSnapshot(
+    taskId: string,
+    modelId: string,
+    snapshot: JobSnapshot,
+    completedAt?: string
+  ): GenerationProviderTask {
+    return {
       provider: 'openrouter',
       taskId,
       modelId,
-      completedAt: new Date().toISOString(),
+      ...(completedAt ? { completedAt } : {}),
       ...(snapshot.generationId ? { generationId: snapshot.generationId } : {})
     };
+  }
+
+  private completedTaskFromSnapshot(taskId: string, modelId: string, snapshot: JobSnapshot): CompletedVideoTask {
+    const downloadUrl = this.pickDownloadUrl(taskId, snapshot) ?? this.defaultContentUrl(taskId);
+    const providerTask = this.providerTaskFromSnapshot(taskId, modelId, snapshot, new Date().toISOString());
     return {
       providerTask,
       videoSource: { kind: 'url', url: downloadUrl },
@@ -288,11 +320,26 @@ export class OpenRouterVideoAdapter implements VideoGenerationAdapter {
       );
     }
     const parsed = await parseJson(response);
-    if (!response.ok) throw new VideoProviderError(safeProviderError(response.status, parsed));
+    if (!response.ok) {
+      const errorSnapshot = jobSnapshot(parsed);
+      const errorTaskId = errorSnapshot.jobId;
+      const providerTask = errorTaskId
+        ? this.providerTaskFromSnapshot(errorTaskId, input.model.id, errorSnapshot)
+        : undefined;
+      const lookupId = [errorSnapshot.generationId, errorTaskId].find((id): id is string => Boolean(id && isOpenRouterGenerationId(id)));
+      const enriched = lookupId
+        ? await this.enrichSnapshotUsage(lookupId, errorSnapshot, input.signal, { verifyZeroCost: true })
+        : errorSnapshot;
+      throw new VideoProviderError(safeProviderError(response.status, parsed), {
+        usage: enriched.usage,
+        providerTask,
+        usageChecked: Boolean(lookupId)
+      });
+    }
     return jobSnapshot(parsed);
   }
 
-  private async pollJob(taskId: string, initialPollingUrl: string, signal?: AbortSignal): Promise<JobSnapshot> {
+  private async pollJob(taskId: string, modelId: string, initialPollingUrl: string, signal?: AbortSignal): Promise<JobSnapshot> {
     const deadline = Date.now() + this.options.pollTimeoutMs;
     let pollingUrl = initialPollingUrl;
     let last: JobSnapshot = { jobId: taskId };
@@ -311,13 +358,13 @@ export class OpenRouterVideoAdapter implements VideoGenerationAdapter {
         this.rememberPollingUrl(taskId, nextUrl);
       }
       if (isFailureStatus(snapshot.status)) {
-        throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage || snapshot.status || 'unknown failure'));
+        throw await this.buildFailureError(taskId, modelId, snapshot, signal);
       }
       if (isSuccessfulStatus(snapshot.status)) {
         return snapshot;
       }
     }
-    throw new Error(`OpenRouter video job timed out after ${this.options.pollTimeoutMs}ms; last status: ${redact(last.status || 'unknown')}.`);
+    throw new Error(`OpenRouter video job timed out after ${this.options.pollTimeoutMs}ms; last status: ${redactProviderSecrets(last.status || 'unknown')}.`);
   }
 
   private async retrieveJob(pollingUrl: string, signal?: AbortSignal): Promise<JobSnapshot> {
@@ -357,7 +404,9 @@ export class OpenRouterVideoAdapter implements VideoGenerationAdapter {
           parseRetryAfterMs(response.headers.get('retry-after'))
         );
       }
-      throw new VideoProviderError(safeProviderError(response.status, parsed));
+      throw new VideoProviderError(safeProviderError(response.status, parsed), {
+        usage: jobSnapshot(parsed).usage
+      });
     }
     return { found: true, data: parsed };
   }
@@ -598,15 +647,14 @@ async function parseJson(response: Response): Promise<unknown> {
 function jobSnapshot(value: unknown): JobSnapshot {
   const root = asRecord(value);
   const output = asRecord(root?.output);
-  const errorValue = root?.error;
-  const errorMessage = typeof errorValue === 'string'
-    ? errorValue
-    : stringField(asRecord(errorValue), ['message']) ?? stringField(root, ['error_message', 'message']);
+  const status = stringField(root, ['status', 'state']);
+  const errorMessage = extractOpenRouterErrorMessage(root)
+    ?? (isFailureStatus(status) ? stringField(root, ['status_detail', 'statusDetail']) : undefined);
   return {
     jobId: stringField(root, ['id', 'generation_id', 'job_id']),
     generationId: stringField(root, ['generation_id', 'generationId']),
     pollingUrl: stringField(root, ['polling_url', 'pollingUrl']),
-    status: stringField(root, ['status', 'state']),
+    status,
     unsignedUrls: stringArrayField(root, ['unsigned_urls', 'unsignedUrls']),
     signedUrls: stringArrayField(root, ['urls']),
     durationSeconds: numberField(output, ['duration', 'duration_seconds', 'durationSeconds']) ?? numberField(root, ['duration', 'duration_seconds']),
@@ -698,37 +746,44 @@ function numberField(record: Record<string, unknown> | undefined, keys: string[]
   return undefined;
 }
 
+function extractRawProviderError(raw: string | undefined): string | undefined {
+  if (!raw?.trim()) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = asRecord(JSON.parse(trimmed));
+      const nested = stringField(asRecord(parsed?.error), ['message', 'detail'])
+        ?? stringField(parsed, ['message', 'detail', 'error_message', 'error']);
+      if (nested) return nested;
+    } catch {
+      // Fall through to plain text raw error.
+    }
+  }
+  return trimmed;
+}
+
+function extractOpenRouterErrorMessage(record: Record<string, unknown> | undefined): string | undefined {
+  if (!record) return undefined;
+  const errorValue = record.error;
+  if (typeof errorValue === 'string' && errorValue.trim()) return errorValue;
+  const errorRecord = asRecord(errorValue);
+  const message = stringField(errorRecord, ['message']);
+  const rawDetail = extractRawProviderError(stringField(asRecord(errorRecord?.metadata), ['raw']));
+  if (rawDetail && (!message || /^provider returned error\.?$/i.test(message.trim()))) {
+    return rawDetail;
+  }
+  return message ?? rawDetail ?? stringField(record, ['error_message', 'message']);
+}
+
 function safeProviderError(status: number, parsed: unknown): string {
   const record = asRecord(parsed);
-  const message = stringField(asRecord(record?.error), ['message'])
-    ?? stringField(record, ['message', 'error'])
+  const message = extractOpenRouterErrorMessage(record)
     ?? `OpenRouter video generation failed (${status}).`;
-  return safeProviderErrorMessage(message);
+  return sanitizeProviderErrorMessage(message, 'Video generation failed.');
 }
 
 function safeNetworkError(error: unknown): string {
-  return redact(error instanceof Error ? error.message : String(error)).slice(0, 300);
-}
-
-function safeProviderErrorMessage(value: string): string {
-  return redact(value)
-    .replace(/^Error:\s*/i, '')
-    .replace(/\b(?:request|trace|task|job|log|event|session|generation)[\s_-]*id\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:-]*["']?/gi, '')
-    .replace(/\b(?:requestId|traceId|taskId|jobId|logId|eventId|sessionId|generationId)\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:-]*["']?/gi, '')
-    .replace(/\(\s*\)/g, '')
-    .replace(/\[\s*\]/g, '')
-    .replace(/\s+([,.;:])/g, '$1')
-    .replace(/\s{2,}/g, ' ')
-    .replace(/[\s,;:.-]+$/g, '')
-    .trim()
-    .slice(0, 300) || 'Video generation failed.';
-}
-
-function redact(value: string): string {
-  return value
-    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
-    .replace(/AWS4-HMAC-SHA256 Credential=\S+/gi, 'AWS4-HMAC-SHA256 Credential=[redacted]')
-    .replace(/https?:\/\/\S+/gi, '[redacted-url]');
+  return redactProviderSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {

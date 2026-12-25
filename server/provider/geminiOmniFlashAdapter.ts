@@ -103,7 +103,10 @@ export class GeminiOmniFlashAdapter implements VideoGenerationAdapter {
     const snapshot = await this.createInteraction(input);
     if (snapshot.interactionId) input.onTaskCreated?.(snapshot.interactionId);
     if (isFailureStatus(snapshot.status) || snapshot.errorMessage) {
-      throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage || snapshot.status || 'unknown failure'));
+      throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage || snapshot.status || 'unknown failure'), {
+        usage: snapshot.usage,
+        ...(snapshot.interactionId ? { providerTask: { provider: 'gemini', taskId: snapshot.interactionId, modelId: input.model.id } } : {})
+      });
     }
 
     let videoSource: CompletedVideoTask['videoSource'];
@@ -182,7 +185,10 @@ export class GeminiOmniFlashAdapter implements VideoGenerationAdapter {
       throw new Error(`Omni Flash interaction failed before HTTP response: ${safeNetworkError(error)}. Check providers.gemini.baseUrl and network access.`, { cause: error });
     }
     const parsed = await parseJson(response);
-    if (!response.ok) throw new VideoProviderError(safeProviderError(response.status, parsed));
+    if (!response.ok) {
+      const snapshot = omniSnapshot(parsed);
+      throw new VideoProviderError(safeProviderError(response.status, parsed), { usage: snapshot.usage });
+    }
     return omniSnapshot(parsed);
   }
 

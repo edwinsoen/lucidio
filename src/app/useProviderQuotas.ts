@@ -13,6 +13,7 @@ export interface ProviderQuotasState {
   refreshing: boolean;
   error: string;
   refresh: (options?: { force?: boolean }) => Promise<void>;
+  scheduleRefresh: () => void;
 }
 
 export function useProviderQuotas({
@@ -83,6 +84,15 @@ export function useProviderQuotas({
     return request;
   }, [onAuthFailure]);
 
+  const scheduleRefresh = useCallback(() => {
+    if (!isAuthorizedRef.current || !mountedRef.current || !hasLoadedRef.current) return;
+    if (usageDelayTimerRef.current !== null) window.clearTimeout(usageDelayTimerRef.current);
+    usageDelayTimerRef.current = window.setTimeout(() => {
+      usageDelayTimerRef.current = null;
+      void refresh({ force: true });
+    }, POST_GENERATION_REFRESH_DELAY_MS);
+  }, [refresh]);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -144,12 +154,7 @@ export function useProviderQuotas({
       const key = usageKey();
       if (key === lastUsageKey) return;
       lastUsageKey = key;
-      if (!hasLoadedRef.current) return;
-      if (usageDelayTimerRef.current !== null) window.clearTimeout(usageDelayTimerRef.current);
-      usageDelayTimerRef.current = window.setTimeout(() => {
-        usageDelayTimerRef.current = null;
-        void refresh({ force: true });
-      }, POST_GENERATION_REFRESH_DELAY_MS);
+      scheduleRefresh();
     });
 
     return () => {
@@ -161,7 +166,7 @@ export function useProviderQuotas({
         usageDelayTimerRef.current = null;
       }
     };
-  }, [isAuthorized, refresh]);
+  }, [isAuthorized, refresh, scheduleRefresh]);
 
-  return { providers, fetchedAt, loading, refreshing, error, refresh };
+  return { providers, fetchedAt, loading, refreshing, error, refresh, scheduleRefresh };
 }

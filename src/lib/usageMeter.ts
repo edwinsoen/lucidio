@@ -1,4 +1,4 @@
-import type { ModelProvider, OutputMode, ProviderQuotaSummary, QuotaUnit } from '../types';
+import type { Generation, GenerationProviderTask, GenerationUsage, ModelProvider, OutputMode, ProviderQuotaSummary, QuotaUnit } from '../types';
 import { listUsageRecords, saveUsageRecord } from './idb';
 
 export interface UsageRecord {
@@ -428,3 +428,55 @@ export function summarizeProviderQuotaPill(providers: readonly ProviderQuotaSumm
     title: providers.map((item) => `${item.displayName}: ${item.effectiveRemainingUsd !== undefined ? formatSignedUsd(item.effectiveRemainingUsd) : item.status}`).join(' · ')
   };
 }
+
+export const RECENT_GENERATION_WINDOW_MS = 20 * 60_000;
+const OPENROUTER_GEN_ID_RE = /^gen-[0-9A-Za-z_-]+$/;
+
+function isOpenRouterGenId(value: string | undefined): value is string {
+  return Boolean(value && value.length <= 128 && OPENROUTER_GEN_ID_RE.test(value));
+}
+
+export function resolveGenerationProviderTask(
+  generation: Pick<Generation, 'providerTask' | 'media' | 'recovery'>
+): GenerationProviderTask | undefined {
+  return generation.providerTask ?? generation.media?.providerTask ?? generation.recovery?.providerTask;
+}
+
+export function needsOpenRouterCostLookup(
+  usage: GenerationUsage | undefined,
+  options: { verifyZeroCost?: boolean } = {}
+): boolean {
+  if (!isValidCost(usage?.costUsd)) return true;
+  if (options.verifyZeroCost && usage.costUsd === 0 && !usage.isByok) return true;
+  return Boolean(usage.isByok && !isValidCost(usage.upstreamCostUsd));
+}
+
+export function hasBillableUsage(usage: GenerationUsage | undefined): boolean {
+  if (!usage) return false;
+  return (isValidCost(usage.costUsd) && usage.costUsd > 0)
+    || (isValidCost(usage.upstreamCostUsd) && usage.upstreamCostUsd > 0)
+    || usage.totalTokens > 0;
+}
+
+export function isRecentForCostVerification(
+  createdAt: string,
+  options: { nowMs?: number; terminatedAtMs?: number } = {}
+): boolean {
+  const nowMs = options.nowMs ?? Date.now();
+  const referenceMs = options.terminatedAtMs ?? Date.parse(createdAt);
+  return Number.isFinite(referenceMs) && nowMs - referenceMs < RECENT_GENERATION_WINDOW_MS;
+}
+
+export function openRouterCostLookupIdForGeneration(
+  generation: Pick<Generation, 'status' | 'usage' | 'providerTask' | 'media' | 'recovery' | 'createdAt'>,
+  options: { nowMs?: number; terminatedAtMs?: number } = {}
+): string | null {
+  if (generation.status !== 'complete' && generation.status !== 'failed' && generation.status !== 'cancelled') return null;
+  const providerTask = resolveGenerationProviderTask(generation);
+  if (providerTask?.provider !== 'openrouter') return null;
+  const isUnsuccessful = generation.status === 'failed' || generation.status === 'cancelled';
+  const isRecent = isRecentForCostVerification(generation.createdAt, options);
+  if (!needsOpenRouterCostLookup(generation.usage, { verifyZeroCost: isUnsuccessful && isRecent })) return null;
+  return [providerTask.generationId, providerTask.taskId].find(isOpenRouterGenId) ?? null;
+}
+

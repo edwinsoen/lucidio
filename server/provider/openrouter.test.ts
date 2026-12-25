@@ -648,6 +648,18 @@ describe('OpenRouterVideoAdapter (/api/v1/videos)', () => {
           data: { id: 'gen-canonical-99', total_cost: 0.64, is_byok: false }
         });
       }
+      if (url === 'https://openrouter.example.test/api/v1/generation?id=gen-vid-zero-clobber-1') {
+        return jsonResponse({
+          data: { id: 'gen-vid-zero-clobber-1', total_cost: 0, is_byok: false }
+        });
+      }
+      if (url === 'https://openrouter.example.test/api/v1/videos/gen-vid-zero-clobber-1') {
+        return jsonResponse({
+          id: 'gen-vid-zero-clobber-1',
+          status: 'failed',
+          usage: { cost: 0.45, is_byok: false }
+        });
+      }
       if (url === 'https://openrouter.example.test/api/v1/generation?id=gen-vid-neterr-1') {
         return jsonResponse({ error: { code: 404, message: 'Not found' } }, 404);
       }
@@ -677,9 +689,87 @@ describe('OpenRouterVideoAdapter (/api/v1/videos)', () => {
       usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.64 }
     });
 
+    const zeroDoesNotClobber = await adapter.fetchGenerationUsage('gen-vid-zero-clobber-1');
+    assert.deepEqual(zeroDoesNotClobber, {
+      found: true,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.45 }
+    });
+
     await assert.rejects(adapter.fetchGenerationUsage('gen-vid-neterr-1'), /failed before HTTP response/);
 
     const missing = await adapter.fetchGenerationUsage('gen-missing-99');
     assert.deepEqual(missing, { found: false });
+  });
+
+  it('checks /api/v1/generation cost on failed video jobs (even when poll reports cost 0) and extracts metadata.raw error messages', async () => {
+    const seenUrls: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url === 'https://openrouter.example.test/api/v1/videos' && init?.method === 'POST') {
+        return jsonResponse({
+          id: 'gen-vid-fail-cost-1',
+          polling_url: 'https://openrouter.example.test/api/v1/videos/gen-vid-fail-cost-1',
+          status: 'pending'
+        }, 202);
+      }
+      if (url === 'https://openrouter.example.test/api/v1/videos/gen-vid-fail-cost-1') {
+        return jsonResponse({
+          id: 'gen-vid-fail-cost-1',
+          generation_id: 'gen-fail-canonical-77',
+          status: 'failed',
+          error: {
+            message: 'Provider returned error',
+            metadata: {
+              raw: JSON.stringify({ error: { message: 'Prompt rejected by upstream safety filter. request_id=req_999' } })
+            }
+          },
+          usage: { cost: 0, is_byok: false }
+        });
+      }
+      if (url === 'https://openrouter.example.test/api/v1/generation?id=gen-fail-canonical-77') {
+        return jsonResponse({
+          data: {
+            id: 'gen-fail-canonical-77',
+            total_cost: 0.45,
+            is_byok: false
+          }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const adapter = new OpenRouterVideoAdapter(openRouterConfig, fetchImpl, {
+      pollIntervalMs: 1,
+      pollTimeoutMs: 500,
+      extractThumbnail: stubThumbnail,
+      retryPolicy: fastRetry,
+      pollRetryPolicy: fastRetry
+    });
+
+    let caught: unknown;
+    try {
+      await adapter.generateTask({
+        model: model('meta/muse-video-2'),
+        endpointId: 'meta/muse-video-2',
+        prompt: 'unsafe test prompt',
+        params: {},
+        references: []
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    assert(caught instanceof VideoProviderError, 'expected VideoProviderError');
+    assert.equal(caught.publicMessage, 'Prompt rejected by upstream safety filter');
+    assert.equal(caught.usageChecked, true);
+    assert.deepEqual(caught.usage, { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.45 });
+    assert.deepEqual(caught.providerTask, {
+      provider: 'openrouter',
+      taskId: 'gen-vid-fail-cost-1',
+      modelId: 'meta/muse-video-2',
+      generationId: 'gen-fail-canonical-77'
+    });
+    assert.equal(seenUrls.includes('https://openrouter.example.test/api/v1/generation?id=gen-fail-canonical-77'), true);
   });
 });

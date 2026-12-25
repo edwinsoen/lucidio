@@ -73,10 +73,25 @@ export function mergeProviderUsage(
   const outputTokens = primary.outputTokens || fallback.outputTokens;
   const totalTokens = primary.totalTokens || fallback.totalTokens || (inputTokens + outputTokens);
   const merged: GenerationUsage = { inputTokens, outputTokens, totalTokens };
-  const costUsd = primary.costUsd ?? fallback.costUsd;
-  const upstreamCostUsd = primary.upstreamCostUsd ?? fallback.upstreamCostUsd;
+  const isByok = Boolean(primary.isByok || fallback.isByok);
+  const costUsd = primary.costUsd === 0 && !isByok && typeof fallback.costUsd === 'number' && fallback.costUsd > 0
+    ? fallback.costUsd
+    : (primary.costUsd ?? fallback.costUsd);
+  const upstreamCostUsd = primary.upstreamCostUsd === 0 && typeof fallback.upstreamCostUsd === 'number' && fallback.upstreamCostUsd > 0
+    ? fallback.upstreamCostUsd
+    : (primary.upstreamCostUsd ?? fallback.upstreamCostUsd);
   if (costUsd !== undefined) merged.costUsd = costUsd;
-  if (primary.isByok || fallback.isByok) merged.isByok = true;
+  if (isByok) merged.isByok = true;
   if (upstreamCostUsd !== undefined) merged.upstreamCostUsd = upstreamCostUsd;
   return merged;
 }
+
+export function needsUsageCostLookup(
+  usage: GenerationUsage | undefined,
+  options: { verifyZeroCost?: boolean } = {}
+): boolean {
+  if (usage?.costUsd === undefined) return true;
+  if (options.verifyZeroCost && usage.costUsd === 0 && !usage.isByok) return true;
+  return Boolean(usage.isByok && usage.upstreamCostUsd === undefined);
+}
+

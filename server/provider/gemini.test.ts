@@ -3,6 +3,8 @@ import { describe, it } from 'node:test';
 import { loadModelCatalog, type ModelCatalogEntry } from '../modelCatalog.js';
 import type { GeminiConfig } from '../providerConfig.js';
 import type { VideoThumbnail } from './videoThumbnail.js';
+import { ImageProviderError } from './imageAdapter.js';
+import { VideoProviderError } from './videoAdapter.js';
 import { GeminiImageAdapter } from './geminiImageAdapter.js';
 import { GeminiVeoAdapter } from './geminiVeoAdapter.js';
 import { GeminiOmniFlashAdapter } from './geminiOmniFlashAdapter.js';
@@ -68,9 +70,57 @@ describe('GeminiImageAdapter (Nano Banana / Interactions API)', () => {
       /did not contain image data/
     );
   });
+
+  it('throws ImageProviderError with sanitized message and usage on provider failure', async () => {
+    const fetchImpl: typeof fetch = async () => jsonResponse({
+      error: { message: 'Image prompt blocked by safety policy. interaction_id: int_123' },
+      usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 0, totalTokenCount: 20 }
+    }, 400);
+    const adapter = new GeminiImageAdapter(geminiConfig, fetchImpl);
+    let caught: unknown;
+    try {
+      await adapter.generate({ model: model('gemini-3.1-flash-image'), endpointId: 'gemini-3.1-flash-image', prompt: 'x', params: {}, references: [] });
+    } catch (error) {
+      caught = error;
+    }
+    assert(caught instanceof ImageProviderError);
+    assert.equal(caught.publicMessage, 'Image prompt blocked by safety policy');
+    assert.deepEqual(caught.usage, { inputTokens: 20, outputTokens: 0, totalTokens: 20 });
+  });
 });
 
 describe('GeminiVeoAdapter (predictLongRunning)', () => {
+  it('surfaces RAI filter reasons and preserves usage on filtered Veo operations', async () => {
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith(':predictLongRunning') && init?.method === 'POST') return jsonResponse({ name: 'operations/veo-rai' });
+      if (url.endsWith('/v1beta/operations/veo-rai')) {
+        return jsonResponse({
+          name: 'operations/veo-rai',
+          done: true,
+          response: {
+            generateVideoResponse: {
+              raiMediaFilteredCount: 1,
+              raiMediaFilteredReasons: ['Prompt violated safety guidelines for depictions of public figures.']
+            },
+            usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 0, totalTokenCount: 12 }
+          }
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const adapter = new GeminiVeoAdapter(geminiConfig, fetchImpl, { pollIntervalMs: 1, pollTimeoutMs: 500, extractThumbnail: stubThumbnail });
+    let caught: unknown;
+    try {
+      await adapter.generate({ model: model('veo-3.1-generate-preview'), endpointId: 'veo-3.1-generate-preview', prompt: 'blocked', params: {}, references: [] });
+    } catch (error) {
+      caught = error;
+    }
+    assert(caught instanceof VideoProviderError);
+    assert.equal(caught.publicMessage, 'Prompt violated safety guidelines for depictions of public figures');
+    assert.deepEqual(caught.usage, { inputTokens: 12, outputTokens: 0, totalTokens: 12 });
+    assert.deepEqual(caught.providerTask, { provider: 'gemini', taskId: 'operations/veo-rai', modelId: 'veo-3.1-generate-preview' });
+  });
   it('submits, polls the operation, downloads the video, and derives a thumbnail', async () => {
     const mp4 = Buffer.from('veo-mp4-bytes');
     const requests: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];

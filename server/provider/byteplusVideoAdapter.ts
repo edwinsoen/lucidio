@@ -14,6 +14,7 @@ import {
   withRetry,
   type RetryPolicy
 } from '../retry.js';
+import { redactProviderSecrets, sanitizeProviderErrorMessage } from './providerError.js';
 import { normalizeProviderUsage } from './usage.js';
 import {
   VideoProviderError,
@@ -91,9 +92,15 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
     const taskId = createSnapshot.taskId;
     if (!taskId) throw new Error('BytePlus video task response did not include a task id.');
     input.onTaskCreated?.(taskId);
+    if (isFailureStatus(createSnapshot.status)) {
+      throw new VideoProviderError(safeProviderErrorMessage(createSnapshot.errorMessage || createSnapshot.status || 'unknown failure'), {
+        usage: createSnapshot.usage,
+        providerTask: { provider: 'byteplus', taskId, modelId: input.model.id }
+      });
+    }
     const finalSnapshot = isSuccessfulStatus(createSnapshot.status) && createSnapshot.videoUrl && createSnapshot.thumbnailUrl
       ? createSnapshot
-      : await this.pollTask(taskId, input.signal);
+      : await this.pollTask(taskId, input.model.id, input.signal);
     return this.completedTaskFromSnapshot(taskId, input.model.id, finalSnapshot);
   }
 
@@ -104,11 +111,14 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
       isRetryable: (error) => isTransientError(error, signal)
     });
     if (isFailureStatus(initial.status)) {
-      throw new VideoProviderError(safeProviderErrorMessage(initial.errorMessage || initial.status || 'unknown failure'));
+      throw new VideoProviderError(safeProviderErrorMessage(initial.errorMessage || initial.status || 'unknown failure'), {
+        usage: initial.usage,
+        providerTask: { provider: 'byteplus', taskId, modelId }
+      });
     }
     const finalSnapshot = isSuccessfulStatus(initial.status) && initial.videoUrl && initial.thumbnailUrl
       ? initial
-      : await this.pollTask(taskId, signal);
+      : await this.pollTask(taskId, modelId, signal);
     return this.completedTaskFromSnapshot(taskId, modelId, finalSnapshot);
   }
 
@@ -119,10 +129,13 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
       isRetryable: (error) => isTransientError(error, signal)
     });
     if (isFailureStatus(snapshot.status)) {
-      throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage || snapshot.status || 'unknown failure'));
+      throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage || snapshot.status || 'unknown failure'), {
+        usage: snapshot.usage,
+        providerTask: { provider: 'byteplus', taskId, modelId }
+      });
     }
     if (!isSuccessfulStatus(snapshot.status)) {
-      throw new Error(`BytePlus video task ${taskId} is not complete (status: ${redact(snapshot.status || 'unknown')}).`);
+      throw new Error(`BytePlus video task ${taskId} is not complete (status: ${redactProviderSecrets(snapshot.status || 'unknown')}).`);
     }
     return this.completedTaskFromSnapshot(taskId, modelId, snapshot);
   }
@@ -203,11 +216,14 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
       throw new Error(`BytePlus video task create failed before HTTP response: ${safeNetworkError(error)}. Check providers.byteplus.modelArk.baseUrl, endpoint region, and network access.`, { cause: error });
     }
     const parsed = await parseJson(response);
-    if (!response.ok) throw new VideoProviderError(safeProviderError(response.status, parsed));
+    if (!response.ok) {
+      const snapshot = taskSnapshot(parsed);
+      throw new VideoProviderError(safeProviderError(response.status, parsed), { usage: snapshot.usage });
+    }
     return taskSnapshot(parsed);
   }
 
-  private async pollTask(taskId: string, signal?: AbortSignal): Promise<TaskSnapshot> {
+  private async pollTask(taskId: string, modelId: string, signal?: AbortSignal): Promise<TaskSnapshot> {
     const deadline = Date.now() + this.options.pollTimeoutMs;
     let last: TaskSnapshot = { taskId };
     while (Date.now() < deadline) {
@@ -219,13 +235,18 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
         isRetryable: (error) => isTransientError(error, signal)
       });
       last = snapshot;
-      if (isFailureStatus(snapshot.status)) throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage || snapshot.status || 'unknown failure'));
+      if (isFailureStatus(snapshot.status)) {
+        throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage || snapshot.status || 'unknown failure'), {
+          usage: snapshot.usage,
+          providerTask: { provider: 'byteplus', taskId, modelId }
+        });
+      }
       if (isSuccessfulStatus(snapshot.status)) {
         if (!snapshot.videoUrl || !snapshot.thumbnailUrl) throw new Error('BytePlus video task succeeded without video and last-frame thumbnail URLs.');
         return snapshot;
       }
     }
-    throw new Error(`BytePlus video task timed out after ${this.options.pollTimeoutMs}ms; last status: ${redact(last.status || 'unknown')}.`);
+    throw new Error(`BytePlus video task timed out after ${this.options.pollTimeoutMs}ms; last status: ${redactProviderSecrets(last.status || 'unknown')}.`);
   }
 
   private async retrieveTask(taskId: string, signal?: AbortSignal): Promise<TaskSnapshot> {
@@ -244,7 +265,8 @@ export class BytePlusVideoAdapter implements VideoGenerationAdapter {
       if (isTransientHttpStatus(response.status)) {
         throw new HttpStatusError(message, response.status, parseRetryAfterMs(response.headers.get('retry-after')));
       }
-      throw new VideoProviderError(message);
+      const snapshot = taskSnapshot(parsed);
+      throw new VideoProviderError(message, { usage: snapshot.usage });
     }
     return taskSnapshot(parsed);
   }
@@ -427,26 +449,10 @@ function safeProviderError(status: number, parsed: unknown): string {
   return safeProviderErrorMessage(message);
 }
 function safeNetworkError(error: unknown): string {
-  return redact(error instanceof Error ? error.message : String(error)).slice(0, 300);
+  return redactProviderSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
 }
 function safeProviderErrorMessage(value: string): string {
-  return redact(value)
-    .replace(/^Error:\s*/i, '')
-    .replace(/\b(?:request|trace|task|job|log|event|session)[\s_-]*id\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:-]*["']?/gi, '')
-    .replace(/\b(?:requestId|traceId|taskId|jobId|logId|eventId|sessionId)\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:-]*["']?/gi, '')
-    .replace(/\(\s*\)/g, '')
-    .replace(/\[\s*\]/g, '')
-    .replace(/\s+([,.;:])/g, '$1')
-    .replace(/\s{2,}/g, ' ')
-    .replace(/[\s,;:.-]+$/g, '')
-    .trim()
-    .slice(0, 300) || 'Video generation failed.';
-}
-function redact(value: string): string {
-  return value
-    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
-    .replace(/AWS4-HMAC-SHA256 Credential=\S+/gi, 'AWS4-HMAC-SHA256 Credential=[redacted]')
-    .replace(/https?:\/\/\S+/gi, '[redacted-url]');
+  return sanitizeProviderErrorMessage(value, 'Video generation failed.');
 }
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(new Error('BytePlus video task polling cancelled.'));

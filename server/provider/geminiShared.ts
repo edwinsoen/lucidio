@@ -1,5 +1,6 @@
 import { getConfiguredSecret, type GeminiConfig } from '../providerConfig.js';
 import { HttpStatusError, parseRetryAfterMs } from '../retry.js';
+import { redactProviderSecrets, sanitizeProviderErrorMessage } from './providerError.js';
 
 export const GEMINI_API_KEY_HEADER = 'x-goog-api-key';
 
@@ -111,7 +112,7 @@ export function numberField(record: Record<string, unknown> | undefined, keys: s
 }
 
 export function safeNetworkError(error: unknown): string {
-  return redact(error instanceof Error ? error.message : String(error)).slice(0, 300);
+  return redactProviderSecrets(error instanceof Error ? error.message : String(error)).slice(0, 300);
 }
 
 export function safeProviderError(status: number, parsed: unknown): string {
@@ -121,24 +122,7 @@ export function safeProviderError(status: number, parsed: unknown): string {
 }
 
 export function safeProviderErrorMessage(value: string): string {
-  return redact(value)
-    .replace(/^Error:\s*/i, '')
-    .replace(/\b(?:request|trace|task|job|log|event|session|operation|interaction)[\s_-]*id\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:/-]*["']?/gi, '')
-    .replace(/\(\s*\)/g, '')
-    .replace(/\[\s*\]/g, '')
-    .replace(/\s+([,.;:])/g, '$1')
-    .replace(/\s{2,}/g, ' ')
-    .replace(/[\s,;:.-]+$/g, '')
-    .trim()
-    .slice(0, 300) || 'Gemini generation failed.';
-}
-
-export function redact(value: string): string {
-  return value
-    .replace(new RegExp(`${GEMINI_API_KEY_HEADER}[:=]?\\s*\\S+`, 'gi'), `${GEMINI_API_KEY_HEADER}: [redacted]`)
-    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
-    .replace(/[?&]key=[^&\s]+/gi, '?key=[redacted]')
-    .replace(/https?:\/\/\S+/gi, '[redacted-url]');
+  return sanitizeProviderErrorMessage(value, 'Gemini generation failed.');
 }
 
 export function isSuccessfulStatus(status: string | undefined): boolean {

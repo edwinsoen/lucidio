@@ -4,9 +4,9 @@ import type { Generation, ModelCatalog } from '../types';
 import type { ResolveMediaUrl } from '../app/useMediaUrls';
 import type { GalleryViewMode } from '../state/uiReducer';
 import { fmtDur, palStyle } from '../lib/data';
-import { generationFailureLabel, generationProgressLabel, generationStatusLabel, previewAssetRole } from '../lib/generationMedia';
+import { generationFailureDetail, generationFailureLabel, generationFailureMessage, generationProgressLabel, generationStatusLabel, previewAssetRole } from '../lib/generationMedia';
 import { activeTaskRule, modelById, modelName } from '../lib/modelCatalog';
-import { formatCostUsd, isValidCost } from '../lib/usageMeter';
+import { formatCostUsd, isValidCost, resolveGenerationProviderTask } from '../lib/usageMeter';
 import { useRecoveringMediaUrl } from '../lib/useRecoveringMediaUrl';
 
 interface GenerationCardProps {
@@ -62,6 +62,8 @@ export function GenerationCard({
   const thumbnailMedia = useRecoveringMediaUrl(generation, mediaUrl, 'thumbnail', previewRole, onResolveMediaUrl);
   const progressLabel = generationProgressLabel(generation);
   const failureLabel = generationFailureLabel(generation);
+  const failureMessage = failed ? generationFailureMessage(generation) : '';
+  const failureDetail = failed ? generationFailureDetail(generation) : '';
   const imageStatusLabel = failed ? generationStatusLabel(generation.status) : pending ? progressLabel : generationStatusLabel(generation.status);
   const rowStatusLabel = failed ? failureLabel : progressLabel;
   const thumbnailStatusLabel = isList && failed ? 'Failed' : isList ? progressLabel : rowStatusLabel;
@@ -101,7 +103,7 @@ export function GenerationCard({
           event.stopPropagation();
           openPreview();
         }}
-        aria-label="Preview generation"
+        aria-label={failed ? `Preview failed ${generation.type}: ${failureDetail}` : 'Preview generation'}
       >
         {thumbnailMedia.visibleUrl && <img className="media-img" src={thumbnailMedia.visibleUrl} alt={generation.prompt} onError={thumbnailMedia.onError} />}
         {pendingVideoList && (
@@ -112,8 +114,11 @@ export function GenerationCard({
         {!pendingVideoList && hasStatusOverlay && !showInteractiveGridRetry && (
           <div className={failed ? 'status-overlay error' : 'status-overlay'}>
             <b>{thumbnailStatusLabel}</b>
+            {failed && !isList && failureMessage && (
+              <span className="status-error-detail" title={failureMessage}>{failureMessage}</span>
+            )}
             {pending && !isList && <i aria-hidden="true" />}
-            {failed && isVideo && !isList && <span className="status-details-link">Show Details</span>}
+            {failed && !isList && <span className="status-details-link">Show Details</span>}
           </div>
         )}
         {isVideo && !hasStatusOverlay && !showThumbnailRetry && (
@@ -132,6 +137,9 @@ export function GenerationCard({
       {showInteractiveGridRetry && (
         <div className="status-overlay error">
           <b>{thumbnailStatusLabel}</b>
+          {failureMessage && (
+            <span className="status-error-detail compact" title={failureMessage}>{failureMessage}</span>
+          )}
           <div className="status-overlay-actions">
             <button
               type="button"
@@ -180,7 +188,12 @@ export function GenerationCard({
   const statusLine = isList && hasStatusOverlay && (
     <div className={`${failed ? 'gen-status-line failed' : 'gen-status-line'} ${pending ? 'in-progress' : ''}`}>
       {pendingVideoList && !hasThumbnail && <span className="status-spinner" aria-hidden="true" />}
-      <span>{rowStatusLabel}</span>
+      <div className="gen-status-text">
+        <span className="gen-status-label">{rowStatusLabel}</span>
+        {failed && failureMessage && (
+          <span className="gen-error-detail" title={failureMessage}>{failureMessage}</span>
+        )}
+      </div>
       {canRetry && (
         <button
           type="button"
@@ -193,7 +206,7 @@ export function GenerationCard({
           <RotateCw size={12} strokeWidth={2.3} /> Retry
         </button>
       )}
-      {failed && (isVideo || canRetry) && (
+      {failed && (
         <button
           type="button"
           onClick={(event) => {
@@ -209,7 +222,8 @@ export function GenerationCard({
 
   const costUsd = generation.usage?.costUsd;
   const costLabel = isValidCost(costUsd) ? formatCostUsd(costUsd) : null;
-  const isOpenRouter = generation.media?.providerTask?.provider === 'openrouter';
+  const providerTask = resolveGenerationProviderTask(generation);
+  const isOpenRouter = providerTask?.provider === 'openrouter' || model?.provider === 'openrouter';
   const upstreamCostUsd = generation.usage?.upstreamCostUsd;
   const costTitle = costLabel
     ? generation.usage?.isByok

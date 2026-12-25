@@ -7,6 +7,8 @@ import {
   formatSignedUsd,
   formatTimeUntil,
   formatTokens,
+  hasBillableUsage,
+  openRouterCostLookupIdForGeneration,
   summarizeProviderQuotaPill,
   summarizeUsageRecords
 } from './usageMeter';
@@ -254,3 +256,89 @@ test('summarizes header quota pill across single and multiple providers', () => 
   assert.equal(multiMixedError?.status, 'warning');
   assert.equal(multiMixedError?.primary, '1/2');
 });
+
+test('selects OpenRouter cost lookup IDs only for terminal jobs and verifies recent $0 failures across slow video runs', () => {
+  const now = Date.parse('2026-12-25T00:20:00.000Z');
+  const recent = '2026-12-25T00:19:00.000Z';
+  const slowVideoCreatedAt = '2026-12-25T00:08:00.000Z'; // 12 minutes earlier (within 20m window)
+  const old = '2026-12-24T23:00:00.000Z';
+  const openRouterTask = {
+    provider: 'openrouter' as const,
+    taskId: 'gen-vid-123',
+    generationId: 'gen-canonical-456',
+    modelId: 'meta/muse-video-2'
+  };
+
+  assert.equal(
+    openRouterCostLookupIdForGeneration({ status: 'failed', providerTask: openRouterTask, createdAt: recent }, { nowMs: now }),
+    'gen-canonical-456'
+  );
+  assert.equal(
+    openRouterCostLookupIdForGeneration({ status: 'cancelled', providerTask: { ...openRouterTask, generationId: undefined }, createdAt: recent }, { nowMs: now }),
+    'gen-vid-123'
+  );
+  // Active uploading jobs must not trigger premature client lookups before server-side finalization finishes.
+  assert.equal(
+    openRouterCostLookupIdForGeneration({ status: 'uploading', recovery: { modelId: 'meta/muse-video-2', providerTask: openRouterTask }, createdAt: recent }, { nowMs: now }),
+    null
+  );
+  assert.equal(
+    openRouterCostLookupIdForGeneration({ status: 'running', providerTask: openRouterTask, createdAt: recent }, { nowMs: now }),
+    null
+  );
+  assert.equal(
+    openRouterCostLookupIdForGeneration({
+      status: 'failed',
+      providerTask: openRouterTask,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.45 },
+      createdAt: recent
+    }, { nowMs: now }),
+    null
+  );
+  // Recent failed/cancelled non-BYOK $0 jobs (including >5m slow video runs or newly terminated jobs) are verified; old $0 ones are not.
+  assert.equal(
+    openRouterCostLookupIdForGeneration({
+      status: 'failed',
+      providerTask: openRouterTask,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 },
+      createdAt: slowVideoCreatedAt
+    }, { nowMs: now }),
+    'gen-canonical-456'
+  );
+  assert.equal(
+    openRouterCostLookupIdForGeneration({
+      status: 'failed',
+      providerTask: openRouterTask,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 },
+      createdAt: old
+    }, { nowMs: now, terminatedAtMs: now - 5_000 }),
+    'gen-canonical-456'
+  );
+  assert.equal(
+    openRouterCostLookupIdForGeneration({
+      status: 'failed',
+      providerTask: openRouterTask,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 },
+      createdAt: old
+    }, { nowMs: now }),
+    null
+  );
+  assert.equal(
+    openRouterCostLookupIdForGeneration({
+      status: 'failed',
+      providerTask: openRouterTask,
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, isByok: true },
+      createdAt: old
+    }, { nowMs: now }),
+    'gen-canonical-456'
+  );
+});
+
+test('distinguishes billable failed usage from free $0 failures', () => {
+  assert.equal(hasBillableUsage(undefined), false);
+  assert.equal(hasBillableUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 }), false);
+  assert.equal(hasBillableUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.35 }), true);
+  assert.equal(hasBillableUsage({ inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, isByok: true, upstreamCostUsd: 0.2 }), true);
+  assert.equal(hasBillableUsage({ inputTokens: 120, outputTokens: 0, totalTokens: 120 }), true);
+});
+

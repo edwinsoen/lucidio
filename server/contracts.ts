@@ -123,6 +123,8 @@ export interface GenerateStatusResponse {
   retryable?: boolean;
   failedStage?: PostGenerationStage;
   recovery?: JobRecoveryHint;
+  providerTask?: GenerationProviderTask;
+  usage?: GenerationUsage;
   result?: { media: GenerationMedia; usage?: GenerationUsage };
   createdAt: string;
   updatedAt: string;

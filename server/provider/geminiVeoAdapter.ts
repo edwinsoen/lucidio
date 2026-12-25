@@ -97,7 +97,7 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
   async generateTask(input: VideoGenerationInput): Promise<CompletedVideoTask> {
     const operationName = await this.createOperation(input);
     input.onTaskCreated?.(operationName);
-    const snapshot = await this.pollOperation(operationName, input.signal);
+    const snapshot = await this.pollOperation(operationName, input.model.id, input.signal);
     return this.completedTaskFromSnapshot(operationName, input.model.id, snapshot);
   }
 
@@ -107,8 +107,13 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
       signal,
       isRetryable: (error) => isTransientError(error, signal)
     });
-    if (initial.errorMessage) throw new VideoProviderError(safeProviderErrorMessage(initial.errorMessage));
-    const finalSnapshot = initial.done ? initial : await this.pollOperation(taskId, signal);
+    if (initial.errorMessage) {
+      throw new VideoProviderError(safeProviderErrorMessage(initial.errorMessage), {
+        usage: initial.usage,
+        providerTask: { provider: 'gemini', taskId, modelId }
+      });
+    }
+    const finalSnapshot = initial.done ? initial : await this.pollOperation(taskId, modelId, signal);
     return this.completedTaskFromSnapshot(taskId, modelId, finalSnapshot);
   }
 
@@ -118,7 +123,12 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
       signal,
       isRetryable: (error) => isTransientError(error, signal)
     });
-    if (snapshot.errorMessage) throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage));
+    if (snapshot.errorMessage) {
+      throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage), {
+        usage: snapshot.usage,
+        providerTask: { provider: 'gemini', taskId, modelId }
+      });
+    }
     if (!snapshot.done) throw new Error(`Veo operation ${taskId} is not complete.`);
     return this.completedTaskFromSnapshot(taskId, modelId, snapshot);
   }
@@ -180,13 +190,16 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
       throw new Error(`Veo operation create failed before HTTP response: ${safeNetworkError(error)}. Check providers.gemini.baseUrl and network access.`, { cause: error });
     }
     const parsed = await parseJson(response);
-    if (!response.ok) throw new VideoProviderError(safeProviderError(response.status, parsed));
+    if (!response.ok) {
+      const snapshot = operationSnapshot(parsed);
+      throw new VideoProviderError(safeProviderError(response.status, parsed), { usage: snapshot.usage });
+    }
     const name = stringField(asRecord(parsed), ['name']);
     if (!name) throw new Error('Veo predictLongRunning response did not include an operation name.');
     return name;
   }
 
-  private async pollOperation(operationName: string, signal?: AbortSignal): Promise<OperationSnapshot> {
+  private async pollOperation(operationName: string, modelId: string, signal?: AbortSignal): Promise<OperationSnapshot> {
     const deadline = Date.now() + this.options.pollTimeoutMs;
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error('Veo operation polling cancelled.');
@@ -196,7 +209,12 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
         signal,
         isRetryable: (error) => isTransientError(error, signal)
       });
-      if (snapshot.errorMessage) throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage));
+      if (snapshot.errorMessage) {
+        throw new VideoProviderError(safeProviderErrorMessage(snapshot.errorMessage), {
+          usage: snapshot.usage,
+          providerTask: { provider: 'gemini', taskId: operationName, modelId }
+        });
+      }
       if (snapshot.done) {
         if (!snapshot.videoUri && !snapshot.videoBytes) throw new Error('Veo operation reported done without a video result.');
         return snapshot;
@@ -221,7 +239,8 @@ export class GeminiVeoAdapter implements VideoGenerationAdapter {
       if (isTransientHttpStatus(response.status)) {
         throw new HttpStatusError(message, response.status, parseRetryAfterMs(response.headers.get('retry-after')));
       }
-      throw new VideoProviderError(message);
+      const snapshot = operationSnapshot(parsed);
+      throw new VideoProviderError(message, { usage: snapshot.usage });
     }
     return operationSnapshot(parsed);
   }
@@ -272,21 +291,33 @@ function coerceDuration(value: number): number {
 function operationSnapshot(value: unknown): OperationSnapshot {
   const root = asRecord(value);
   const response = asRecord(root?.response);
-  const samples = firstArray(response?.generatedSamples) ?? firstArray(response?.videos) ?? firstArray(response?.generateVideoResponse) ?? firstArray(asRecord(response?.generateVideoResponse)?.generatedSamples);
+  const generateVideoResponse = asRecord(response?.generateVideoResponse);
+  const samples = firstArray(response?.generatedSamples) ?? firstArray(response?.videos) ?? firstArray(response?.generateVideoResponse) ?? firstArray(generateVideoResponse?.generatedSamples);
   const sample = asRecord(samples?.[0]) ?? asRecord(response?.video) ?? response;
   const video = asRecord(sample?.video) ?? sample;
   const errorRecord = asRecord(root?.error);
+  const videoUri = stringField(video, ['uri', 'url', 'video_uri', 'videoUri']);
+  const videoBytes = stringField(video, ['bytesBase64Encoded', 'videoBytes', 'data']);
+  const raiReasons = !videoUri && !videoBytes
+    ? (stringArray(generateVideoResponse?.raiMediaFilteredReasons) ?? stringArray(response?.raiMediaFilteredReasons))
+    : undefined;
   return {
     name: stringField(root, ['name']),
     done: root?.done === true,
-    videoUri: stringField(video, ['uri', 'url', 'video_uri', 'videoUri']),
-    videoBytes: stringField(video, ['bytesBase64Encoded', 'videoBytes', 'data']),
+    videoUri,
+    videoBytes,
     durationSeconds: numberField(video, ['durationSeconds', 'duration_seconds', 'duration']),
-    usage: normalizeProviderUsage(root?.metadata ?? response?.usageMetadata ?? response?.usage),
-    errorMessage: stringField(errorRecord, ['message']) ?? stringField(asRecord(root?.response), ['error'])
+    usage: normalizeProviderUsage(response?.usageMetadata) ?? normalizeProviderUsage(response?.usage) ?? normalizeProviderUsage(root?.metadata),
+    errorMessage: stringField(errorRecord, ['message']) ?? stringField(response, ['error']) ?? raiReasons?.[0]
   };
 }
 
 function firstArray(value: unknown): unknown[] | undefined {
   return Array.isArray(value) ? value : undefined;
+}
+
+function stringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const strings = value.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()));
+  return strings.length ? strings : undefined;
 }
