@@ -3,7 +3,7 @@ import { Download, RotateCw, Star, Trash2, X } from 'lucide-react';
 import type { Generation, ModelCatalog, Project, Scene } from '../types';
 import type { ResolveMediaUrl } from '../app/useMediaUrls';
 import { fmtDur, palStyle } from '../lib/data';
-import { generationFailureDetail, generationFailureLabel, generationProgressLabel, generationStatusLabel } from '../lib/generationMedia';
+import { generationFailureDetail, generationFailureLabel, generationFailureMessage, generationProgressLabel, generationStatusLabel } from '../lib/generationMedia';
 import { activeTaskRule, displayCatalogValue, modelById, modelName, parameterLabel } from '../lib/modelCatalog';
 import { formatCostUsd, isValidCost } from '../lib/usageMeter';
 import { useRecoveringMediaUrl } from '../lib/useRecoveringMediaUrl';
@@ -50,6 +50,7 @@ export function PreviewModal({
   const canRetry = failed && Boolean(generation.retryable && generation.jobId);
   const progressLabel = generationProgressLabel(generation);
   const failureLabel = generationFailureLabel(generation);
+  const failureMessage = failed ? generationFailureMessage(generation) : '';
   const failureDetail = generationFailureDetail(generation);
   const primaryMedia = useRecoveringMediaUrl(generation, mediaUrl, 'preview', 'primary', onResolveMediaUrl);
   const posterMedia = useRecoveringMediaUrl(generation, posterUrl, 'thumbnail', 'thumbnail', onResolveMediaUrl);
@@ -159,6 +160,9 @@ export function PreviewModal({
           {!primaryMedia.visibleUrl && (!posterMedia.visibleUrl || previewFailed) && (
             <div className={failed ? 'status-overlay error' : 'status-overlay'}>
               <b>{previewFailed ? 'Preview unavailable' : failed ? failureLabel : progressLabel}</b>
+              {failed && !previewFailed && failureMessage && (
+                <p className="status-error-detail preview-status-error">{failureMessage}</p>
+              )}
               {pending && <i aria-hidden="true" />}
               {canRetry && (
                 <button type="button" className="preview-retry-button" onClick={() => onRetry(generation.id)}>

@@ -3,6 +3,8 @@ import path from 'node:path';
 import sharp from 'sharp';
 import {
   apiError,
+  type GenerationProviderTask,
+  type GenerationUsage,
   type JobRecoveryHint,
   type PostGenerationStage,
   type PresignRequest,
@@ -17,14 +19,15 @@ import { GeminiImageAdapter } from './provider/geminiImageAdapter.js';
 import { GeminiVeoAdapter } from './provider/geminiVeoAdapter.js';
 import { GeminiOmniFlashAdapter } from './provider/geminiOmniFlashAdapter.js';
 import { isOpenRouterGenerationId, OpenRouterVideoAdapter } from './provider/openRouterVideoAdapter.js';
+import { ProviderError, sanitizeProviderErrorMessage } from './provider/providerError.js';
 import { fetchAllProviderQuotas, type ProviderQuotaFetcher } from './provider/providerQuotas.js';
-import { mergeProviderUsage } from './provider/usage.js';
+import { mergeProviderUsage, needsUsageCostLookup } from './provider/usage.js';
 import type { ImageGenerationAdapter } from './provider/imageAdapter.js';
 import { VideoProviderError, type CompletedVideoTask, type VideoGenerationAdapter, type VideoReferenceInput } from './provider/videoAdapter.js';
 import { defaultVideoPreprocessor, InvalidMediaError, WAV_HEADER_BYTES, type VideoPreprocessor } from './provider/videoPreprocessing.js';
 import { endpointRefForModel, geminiConfigOrThrow, hasConfiguredModel, loadProviderConfig, openRouterConfigOrThrow, ProviderConfigError, type ProviderConfig } from './providerConfig.js';
 import { RequestValidationError, supportedReferenceIntentsForModel, validateGenerateRequest } from './generationValidation.js';
-import { JobStore, type ImageJobCheckpoint, type VideoJobCheckpoint } from './jobs.js';
+import { JobStore, type ImageJobCheckpoint, type JobRecord, type VideoJobCheckpoint } from './jobs.js';
 import {
   assertContentTypeMatchesKey,
   contentTypeForKey,
@@ -59,6 +62,7 @@ const REFERENCE_MAX_BYTES = 30 * 1024 * 1024;
 const REFERENCE_AUDIO_TOTAL_MAX_BYTES = 128 * 1024 * 1024;
 const SOURCE_VIDEO_PREPROCESS_MAX_BYTES = 500 * 1024 * 1024;
 type GenerationModality = 'image' | 'video';
+type ProviderUsageLookup = (generationId: string, signal?: AbortSignal) => Promise<{ found: boolean; usage?: GenerationUsage }>;
 
 export interface AppDependencies {
   catalog?: ModelCatalog;
@@ -116,7 +120,13 @@ export function createApp(deps: AppDependencies = {}) {
   const videoPreprocessor = deps.videoPreprocessor ?? defaultVideoPreprocessor;
   const postGenRetryPolicy = deps.retryPolicy ?? DEFAULT_POST_GEN_RETRY_POLICY;
   const mediaRetryPolicy = deps.mediaRetryPolicy ?? DEFAULT_MEDIA_RETRY_POLICY;
-  const activeJobs = new Map<string, { controller: AbortController; taskId?: string; cancelProvider?: (taskId: string) => Promise<void> }>();
+  const activeJobs = new Map<string, {
+    controller: AbortController;
+    taskId?: string;
+    cancelProvider?: (taskId: string) => Promise<void>;
+    fetchUsage?: ProviderUsageLookup;
+  }>();
+  const pendingCancelLookups = new Map<string, Promise<GenerationUsage | undefined>>();
 
   app.use('/api', (req, res, next) => {
     const started = Date.now();
@@ -269,9 +279,11 @@ export function createApp(deps: AppDependencies = {}) {
       res.status(202).json({ ok: true, jobId: job.id, status: job.status });
       const controller = new AbortController();
       let runner: Promise<void>;
+      let fetchUsage: ProviderUsageLookup | undefined;
       if (validated.model.modality === 'video') {
         const adapter = videoAdapter(validated.model);
-        activeJobs.set(job.id, { controller, cancelProvider: adapter.cancel?.bind(adapter) });
+        fetchUsage = adapter.fetchGenerationUsage?.bind(adapter);
+        activeJobs.set(job.id, { controller, cancelProvider: adapter.cancel?.bind(adapter), fetchUsage });
         runner = runVideoJob({
           jobs,
           jobId: job.id,
@@ -289,7 +301,7 @@ export function createApp(deps: AppDependencies = {}) {
             const active = activeJobs.get(job.id);
             if (active) active.taskId = taskId;
           }
-        }).finally(() => activeJobs.delete(job.id));
+        });
       } else {
         const adapter = imageAdapter(validated.model);
         activeJobs.set(job.id, { controller });
@@ -305,11 +317,11 @@ export function createApp(deps: AppDependencies = {}) {
           retryPolicy: postGenRetryPolicy,
           mediaRetryPolicy,
           signal: controller.signal
-        }).finally(() => activeJobs.delete(job.id));
+        });
       }
-      void runner.catch((error) => {
-        safeFailJob(jobs, job.id, validated.model.modality, error, logger);
-      });
+      void runner
+        .catch((error) => failJobWithUsageLookup({ jobs, jobId: job.id, modality: validated.model.modality, error, fetchUsage, logger }))
+        .finally(() => activeJobs.delete(job.id));
     } catch (error) {
       respondKnownError(res, error);
     }
@@ -327,7 +339,8 @@ export function createApp(deps: AppDependencies = {}) {
   }) {
     const { jobId, model, adapter, taskId, generationId, keyPrefix, uploadedVideo, uploadedThumbnail } = input;
     const controller = new AbortController();
-    activeJobs.set(jobId, { controller, taskId, cancelProvider: adapter.cancel?.bind(adapter) });
+    const fetchUsage = adapter.fetchGenerationUsage?.bind(adapter);
+    activeJobs.set(jobId, { controller, taskId, cancelProvider: adapter.cancel?.bind(adapter), fetchUsage });
     const runner = (async () => {
       const completedTask = adapter.resumeTask
         ? await adapter.resumeTask(taskId, model.id, controller.signal)
@@ -352,7 +365,9 @@ export function createApp(deps: AppDependencies = {}) {
         status: 'uploading',
         progress: { label: generationProgressLabel('video', 'saving') },
         checkpoint,
-        recovery: buildRecoveryHint(checkpoint)
+        recovery: buildRecoveryHint(checkpoint),
+        providerTask: completedTask.providerTask,
+        ...(completedTask.usage ? { usage: completedTask.usage } : {})
       });
       await finalizeVideoJob({
         jobs,
@@ -364,11 +379,11 @@ export function createApp(deps: AppDependencies = {}) {
         retryPolicy: postGenRetryPolicy,
         signal: controller.signal
       });
-    })().finally(() => activeJobs.delete(jobId));
+    })();
 
-    void runner.catch((error) => {
-      safeFailJob(jobs, jobId, 'video', error, logger);
-    });
+    void runner
+      .catch((error) => failJobWithUsageLookup({ jobs, jobId, modality: 'video', error, fetchUsage, logger }))
+      .finally(() => activeJobs.delete(jobId));
   }
 
   app.post('/api/generate/:jobId/resume', (req, res) => {
@@ -400,6 +415,13 @@ export function createApp(deps: AppDependencies = {}) {
       const uploadedThumbnail = validateRecoveredAsset(recovery.uploadedThumbnail, keyPrefix, 'image');
       const taskId = recovery.providerTask.taskId.trim();
       const generationId = sanitizeGenerationId(recovery.generationId) ?? `gen_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      const resumedProviderTask: GenerationProviderTask = {
+        provider: model.provider,
+        taskId,
+        modelId: model.id,
+        ...(recovery.providerTask.completedAt ? { completedAt: recovery.providerTask.completedAt } : {}),
+        ...(recovery.providerTask.generationId ? { generationId: recovery.providerTask.generationId } : {})
+      };
 
       jobs.createWithId(jobId, {
         modality: 'video',
@@ -408,10 +430,11 @@ export function createApp(deps: AppDependencies = {}) {
         keyPrefix,
         status: 'running',
         progress: { label: generationProgressLabel('video', 'generating') },
+        providerTask: resumedProviderTask,
         recovery: {
           modelId: model.id,
           generationId,
-          providerTask: { provider: model.provider, taskId, modelId: model.id, completedAt: recovery.providerTask.completedAt },
+          providerTask: resumedProviderTask,
           uploadedVideo,
           uploadedThumbnail
         }
@@ -468,18 +491,26 @@ export function createApp(deps: AppDependencies = {}) {
           res.status(202).json({ ok: true, jobId, status: 'uploading' });
 
           const controller = new AbortController();
-          activeJobs.set(jobId, { controller });
+          const videoAdapterInstance = checkpoint.modality === 'video'
+            ? (model ? videoAdapter(model) : deps.videoAdapter!)
+            : undefined;
+          const fetchUsage = videoAdapterInstance?.fetchGenerationUsage?.bind(videoAdapterInstance);
+          activeJobs.set(jobId, {
+            controller,
+            ...(checkpoint.modality === 'video' ? { taskId: checkpoint.completedTask.providerTask.taskId } : {}),
+            ...(fetchUsage ? { fetchUsage } : {})
+          });
           const runner = checkpoint.modality === 'video'
             ? finalizeVideoJob({
                 jobs,
                 jobId,
                 checkpoint,
                 storage: storage(),
-                videoAdapter: model ? videoAdapter(model) : deps.videoAdapter!,
+                videoAdapter: videoAdapterInstance!,
                 logger,
                 retryPolicy: postGenRetryPolicy,
                 signal: controller.signal
-              }).finally(() => activeJobs.delete(jobId))
+              })
             : finalizeImageJob({
                 jobs,
                 jobId,
@@ -489,11 +520,11 @@ export function createApp(deps: AppDependencies = {}) {
                 logger,
                 retryPolicy: postGenRetryPolicy,
                 signal: controller.signal
-              }).finally(() => activeJobs.delete(jobId));
+              });
 
-          void runner.catch((error) => {
-            safeFailJob(jobs, jobId, checkpoint.modality, error, logger);
-          });
+          void runner
+            .catch((error) => failJobWithUsageLookup({ jobs, jobId, modality: checkpoint.modality, error, fetchUsage, logger }))
+            .finally(() => activeJobs.delete(jobId));
           return;
         }
       }
@@ -526,6 +557,13 @@ export function createApp(deps: AppDependencies = {}) {
       const uploadedThumbnail = validateRecoveredAsset(recovery.uploadedThumbnail, keyPrefix, 'image');
       const taskId = recovery.providerTask.taskId.trim();
       const generationId = sanitizeGenerationId(recovery.generationId) ?? `gen_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      const recoveredProviderTask: GenerationProviderTask = {
+        provider: model.provider,
+        taskId,
+        modelId: model.id,
+        ...(recovery.providerTask?.completedAt ? { completedAt: recovery.providerTask.completedAt } : {}),
+        ...(recovery.providerTask?.generationId ? { generationId: recovery.providerTask.generationId } : {})
+      };
 
       if (existing) {
         jobs.patch(jobId, {
@@ -534,19 +572,22 @@ export function createApp(deps: AppDependencies = {}) {
           error: undefined,
           retryable: undefined,
           failedStage: undefined,
+          providerTask: recoveredProviderTask,
           cancelled: false
         });
       } else {
         jobs.createWithId(jobId, {
           status: 'uploading',
-          progress: { label: 'Resuming video' }
+          progress: { label: 'Resuming video' },
+          providerTask: recoveredProviderTask
         });
       }
       logger.info(`[job:${jobId}] restart-recovery model=${model.id} provider=${model.provider}`);
       res.status(202).json({ ok: true, jobId, status: 'uploading' });
 
       const controller = new AbortController();
-      activeJobs.set(jobId, { controller });
+      const fetchUsage = adapter.fetchGenerationUsage?.bind(adapter);
+      activeJobs.set(jobId, { controller, taskId, fetchUsage });
       const runner = (async () => {
         const refreshedTask = await runPostGenStage(
           { jobs, jobId, stage: 'download_video', label: 'Fetching video result', logger, retryPolicy: postGenRetryPolicy, signal: controller.signal },
@@ -566,7 +607,11 @@ export function createApp(deps: AppDependencies = {}) {
           uploadedThumbnail,
           usage: refreshedTask.usage
         };
-        jobs.patch(jobId, { checkpoint });
+        jobs.patch(jobId, {
+          checkpoint,
+          providerTask: refreshedTask.providerTask,
+          ...(refreshedTask.usage ? { usage: refreshedTask.usage } : {})
+        });
         await finalizeVideoJob({
           jobs,
           jobId,
@@ -577,43 +622,91 @@ export function createApp(deps: AppDependencies = {}) {
           retryPolicy: postGenRetryPolicy,
           signal: controller.signal
         });
-      })().finally(() => activeJobs.delete(jobId));
+      })();
 
-      void runner.catch((error) => {
-        if (error instanceof PostGenerationStageError && !jobs.get(jobId)?.checkpoint) {
-          jobs.patch(jobId, {
-            status: 'failed',
-            progress: { label: stageFailureLabel(error.stage) },
-            error: publicPostGenFailureMessage(error.stage, error.causeError),
-            retryable: true,
-            failedStage: error.stage,
-            recovery: {
-              modelId: model.id,
-              generationId,
-              providerTask: { provider: model.provider, taskId, modelId: model.id, completedAt: recovery.providerTask?.completedAt },
-              uploadedVideo,
-              uploadedThumbnail
+      void runner
+        .catch(async (error) => {
+          if (error instanceof PostGenerationStageError && !jobs.get(jobId)?.checkpoint) {
+            if (error.causeError instanceof ProviderError) {
+              await failJobWithUsageLookup({ jobs, jobId, modality: 'video', error: error.causeError, fetchUsage, logger });
+              return;
             }
-          });
-          logger.error(`[job:${jobId}] failed stage=${error.stage} ${safeErrorMessage(error.causeError)}`);
-          return;
-        }
-        safeFailJob(jobs, jobId, 'video', error, logger);
-      });
+            const current = jobs.get(jobId);
+            const finalTask = current?.providerTask ?? recoveredProviderTask;
+            jobs.patch(jobId, {
+              status: 'failed',
+              progress: { label: stageFailureLabel(error.stage) },
+              error: publicPostGenFailureMessage(error.stage, error.causeError),
+              retryable: true,
+              failedStage: error.stage,
+              providerTask: finalTask,
+              ...(current?.usage ? { usage: current.usage } : {}),
+              recovery: {
+                modelId: model.id,
+                generationId,
+                providerTask: finalTask,
+                uploadedVideo,
+                uploadedThumbnail
+              }
+            });
+            logger.error(`[job:${jobId}] failed stage=${error.stage} ${safeErrorMessage(error.causeError)}`);
+            return;
+          }
+          await failJobWithUsageLookup({ jobs, jobId, modality: 'video', error, fetchUsage, logger });
+        })
+        .finally(() => activeJobs.delete(jobId));
     } catch (error) {
       respondKnownError(res, error);
     }
   });
 
   app.post('/api/generate/:jobId/cancel', async (req, res) => {
-    const job = jobs.cancel(req.params.jobId);
-    const active = activeJobs.get(job.id);
+    const jobId = req.params.jobId;
+    const existingLookup = pendingCancelLookups.get(jobId);
+    if (existingLookup) {
+      const fetchedUsage = await existingLookup;
+      const job = jobs.cancel(jobId, fetchedUsage);
+      return res.json({ ok: true, jobId: job.id, status: job.status });
+    }
+
+    const active = activeJobs.get(jobId);
+    const existing = jobs.get(jobId);
     if (active) {
       active.controller.abort();
       if (active.taskId && active.cancelProvider) void active.cancelProvider(active.taskId)
-        .then(() => logger.info(`[job:${job.id}] provider-cancel task=${active.taskId}`))
-        .catch((error) => logger.warn(`[job:${job.id}] provider-cancel-failed ${safeErrorMessage(error)}`));
+        .then(() => logger.info(`[job:${jobId}] provider-cancel task=${active.taskId}`))
+        .catch((error) => logger.warn(`[job:${jobId}] provider-cancel-failed ${safeErrorMessage(error)}`));
     }
+    const existingProviderTask = existing?.providerTask
+      ?? existing?.recovery?.providerTask
+      ?? (existing?.checkpoint?.modality === 'video' ? existing.checkpoint.completedTask.providerTask : undefined);
+    const existingUsage = existing?.usage ?? existing?.checkpoint?.usage;
+    const lookupId = existingProviderTask?.generationId ?? existingProviderTask?.taskId ?? active?.taskId;
+
+    if (
+      active?.fetchUsage
+      && lookupId
+      && existing
+      && !existing.cancelled
+      && existing.status !== 'complete'
+      && existing.status !== 'failed'
+      && existing.status !== 'cancelled'
+      && needsUsageCostLookup(existingUsage, { verifyZeroCost: true })
+    ) {
+      jobs.patch(jobId, { cancelled: true });
+      const lookup = lookupProviderUsageBestEffort(active.fetchUsage, lookupId, logger, jobId, 2_500);
+      pendingCancelLookups.set(jobId, lookup);
+      try {
+        const fetchedUsage = await lookup;
+        const job = jobs.cancel(jobId, fetchedUsage);
+        return res.json({ ok: true, jobId: job.id, status: job.status });
+      } finally {
+        if (pendingCancelLookups.get(jobId) === lookup) {
+          pendingCancelLookups.delete(jobId);
+        }
+      }
+    }
+    const job = jobs.cancel(jobId);
     res.json({ ok: true, jobId: job.id, status: job.status });
   });
 
@@ -790,6 +883,11 @@ export function createApp(deps: AppDependencies = {}) {
   return app;
 
   function resumePersistedJobs() {
+    for (const job of jobs.list()) {
+      if (job.cancelled && job.status !== 'cancelled' && job.status !== 'complete' && job.status !== 'failed') {
+        jobs.cancel(job.id);
+      }
+    }
     const pending = jobs.list().filter(
       (job) => !job.cancelled && (job.status === 'queued' || job.status === 'running' || job.status === 'uploading')
     );
@@ -845,10 +943,16 @@ export function createApp(deps: AppDependencies = {}) {
             uploadedThumbnail,
             usage: resumable.usage
           };
-          jobs.patch(job.id, { checkpoint, progress: { label: 'Resuming video' } });
+          jobs.patch(job.id, {
+            checkpoint,
+            progress: { label: 'Resuming video' },
+            providerTask: resumable.providerTask,
+            ...(resumable.usage ? { usage: resumable.usage } : {})
+          });
           logger.info(`[job:${job.id}] startup-resume-uploading model=${model.id}`);
           const controller = new AbortController();
-          activeJobs.set(job.id, { controller, taskId: resumable.providerTask.taskId, cancelProvider: adapter.cancel?.bind(adapter) });
+          const fetchUsage = adapter.fetchGenerationUsage?.bind(adapter);
+          activeJobs.set(job.id, { controller, taskId: resumable.providerTask.taskId, cancelProvider: adapter.cancel?.bind(adapter), fetchUsage });
           void finalizeVideoJob({
             jobs,
             jobId: job.id,
@@ -858,9 +962,9 @@ export function createApp(deps: AppDependencies = {}) {
             logger,
             retryPolicy: postGenRetryPolicy,
             signal: controller.signal
-          }).finally(() => activeJobs.delete(job.id)).catch((error) => {
-            safeFailJob(jobs, job.id, 'video', error, logger);
-          });
+          })
+            .catch((error) => failJobWithUsageLookup({ jobs, jobId: job.id, modality: 'video', error, fetchUsage, logger }))
+            .finally(() => activeJobs.delete(job.id));
           continue;
         }
       }
@@ -891,6 +995,8 @@ export function createApp(deps: AppDependencies = {}) {
       }
 
       logger.warn(`[job:${job.id}] interrupted-by-restart status=${job.status} modality=${modality}`);
+      const interruptedProviderTask = job.providerTask ?? job.recovery?.providerTask ?? job.resumableTask?.providerTask;
+      const interruptedUsage = job.usage ?? job.resumableTask?.usage;
       jobs.patch(job.id, {
         status: 'failed',
         progress: { label: generationProgressLabel(modality, 'failed') },
@@ -899,7 +1005,9 @@ export function createApp(deps: AppDependencies = {}) {
         failedStage: undefined,
         recovery: undefined,
         checkpoint: undefined,
-        resumableTask: undefined
+        resumableTask: undefined,
+        ...(interruptedProviderTask ? { providerTask: interruptedProviderTask } : {}),
+        ...(interruptedUsage ? { usage: interruptedUsage } : {})
       });
     }
   }
@@ -1010,7 +1118,12 @@ async function runImageJob(input: {
   }
 
   input.logger.info(`[job:${jobId}] provider-complete source=${checkpoint.completedTask.imageSource.kind}`);
-  jobs.patch(jobId, { status: 'uploading', progress: { label: generationProgressLabel('image', 'saving') }, checkpoint });
+  jobs.patch(jobId, {
+    status: 'uploading',
+    progress: { label: generationProgressLabel('image', 'saving') },
+    checkpoint,
+    ...(checkpoint.usage ? { usage: checkpoint.usage } : {})
+  });
   await finalizeImageJob({
     jobs,
     jobId,
@@ -1087,6 +1200,7 @@ async function finalizeImageJob(input: {
     }
 
     const primary = checkpoint.uploadedImage!;
+    const finalUsage = mergeProviderUsage(checkpoint.usage, jobs.get(jobId)?.usage);
     jobs.patch(jobId, {
       status: 'complete',
       progress: { label: 'Complete', percent: 100 },
@@ -1096,7 +1210,8 @@ async function finalizeImageJob(input: {
       recovery: undefined,
       checkpoint: undefined,
       resumableTask: undefined,
-      result: { media: { ...primary, kind: 'image', role: 'primary' }, usage: checkpoint.usage }
+      ...(finalUsage ? { usage: finalUsage } : {}),
+      result: { media: { ...primary, kind: 'image', role: 'primary' }, usage: finalUsage }
     });
     input.logger.info(`[job:${jobId}] complete key=${primary.key} size=${primary.size}`);
   } catch (error) {
@@ -1133,6 +1248,7 @@ async function runVideoJob(input: {
   const onProviderTaskCreated = (taskId: string) => {
     input.onTaskCreated?.(taskId);
     if (jobs.get(jobId)?.cancelled) return;
+    const providerTask: GenerationProviderTask = { provider: validated.model.provider, taskId, modelId: validated.model.id };
     jobs.patch(jobId, {
       status: 'running',
       progress: { label: generationProgressLabel('video', 'generating') },
@@ -1140,10 +1256,11 @@ async function runVideoJob(input: {
       modelId: validated.model.id,
       generationId,
       keyPrefix: input.keyPrefix,
+      providerTask,
       recovery: {
         modelId: validated.model.id,
         generationId,
-        providerTask: { provider: validated.model.provider, taskId, modelId: validated.model.id }
+        providerTask
       }
     });
   };
@@ -1234,7 +1351,9 @@ async function runVideoJob(input: {
     status: 'uploading',
     progress: { label: generationProgressLabel('video', 'saving') },
     checkpoint,
-    recovery: buildRecoveryHint(checkpoint)
+    recovery: buildRecoveryHint(checkpoint),
+    providerTask: checkpoint.completedTask.providerTask,
+    ...(checkpoint.usage ? { usage: checkpoint.usage } : {})
   });
 
   await finalizeVideoJob({
@@ -1618,6 +1737,7 @@ async function finalizeVideoJob(input: {
 
     const primary = checkpoint.uploadedVideo!;
     const thumbnail = checkpoint.uploadedThumbnail!;
+    const finalUsage = mergeProviderUsage(checkpoint.usage, jobs.get(jobId)?.usage);
     jobs.patch(jobId, {
       status: 'complete',
       progress: { label: 'Complete', percent: 100 },
@@ -1627,6 +1747,8 @@ async function finalizeVideoJob(input: {
       recovery: undefined,
       checkpoint: undefined,
       resumableTask: undefined,
+      providerTask: checkpoint.completedTask.providerTask,
+      ...(finalUsage ? { usage: finalUsage } : {}),
       result: {
         media: {
           ...primary,
@@ -1642,7 +1764,7 @@ async function finalizeVideoJob(input: {
           },
           providerTask: checkpoint.completedTask.providerTask
         },
-        usage: checkpoint.usage
+        usage: finalUsage
       }
     });
     input.logger.info(`[job:${jobId}] complete videoKey=${primary.key} thumbnailKey=${thumbnail.key} size=${primary.size}`);
@@ -1732,32 +1854,115 @@ function referenceAssetForProvider(reference: ReturnType<typeof validateGenerate
   return reference.media;
 }
 
-function safeFailJob(jobs: JobStore, jobId: string, modality: GenerationModality, error: unknown, logger: Pick<Console, 'info' | 'warn' | 'error'> = console) {
+async function lookupProviderUsageBestEffort(
+  fetchUsage: ProviderUsageLookup,
+  lookupId: string,
+  logger: Pick<Console, 'warn'>,
+  jobId: string,
+  timeoutMs = 10_000
+): Promise<GenerationUsage | undefined> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('Usage lookup timed out.')), timeoutMs);
+  try {
+    const result = await fetchUsage(lookupId, controller.signal);
+    return result.found ? result.usage : undefined;
+  } catch (error) {
+    logger.warn(`[job:${jobId}] failure-usage-lookup-failed ${safeErrorMessage(error)}`);
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function unwrapProviderFailure(error: unknown): unknown {
+  return error instanceof PostGenerationStageError && error.causeError instanceof ProviderError
+    ? error.causeError
+    : error;
+}
+
+function resolveJobFailureMetadata(
+  existing: JobRecord,
+  error: unknown
+): { providerTask?: GenerationProviderTask; usage?: GenerationUsage } {
+  const errorTask = error instanceof ProviderError ? error.providerTask : undefined;
+  const errorUsage = error instanceof ProviderError ? error.usage : undefined;
+  const checkpointTask = existing.checkpoint?.modality === 'video' ? existing.checkpoint.completedTask.providerTask : undefined;
+  return {
+    providerTask: errorTask ?? checkpointTask ?? existing.providerTask ?? existing.recovery?.providerTask,
+    usage: mergeProviderUsage(errorUsage, existing.usage ?? existing.checkpoint?.usage)
+  };
+}
+
+async function failJobWithUsageLookup(input: {
+  jobs: JobStore;
+  jobId: string;
+  modality: GenerationModality;
+  error: unknown;
+  fetchUsage?: ProviderUsageLookup;
+  logger?: Pick<Console, 'info' | 'warn' | 'error'>;
+}): Promise<void> {
+  const { jobs, jobId, modality, error, fetchUsage, logger = console } = input;
   const existing = jobs.get(jobId);
   if (!existing || existing.cancelled || existing.status === 'cancelled') return;
-  if (error instanceof PostGenerationStageError && existing.checkpoint) {
-    logger.error(`[job:${jobId}] failed stage=${error.stage} ${safeErrorMessage(error.causeError)}`);
+
+  const effectiveError = unwrapProviderFailure(error);
+  const { providerTask, usage: initialUsage } = resolveJobFailureMetadata(existing, effectiveError);
+  let usage = initialUsage;
+
+  const alreadyChecked = effectiveError instanceof ProviderError && Boolean(effectiveError.usageChecked);
+  const lookupId = providerTask?.generationId ?? providerTask?.taskId;
+  if (fetchUsage && lookupId && !alreadyChecked && needsUsageCostLookup(usage, { verifyZeroCost: true })) {
+    const fetchedUsage = await lookupProviderUsageBestEffort(fetchUsage, lookupId, logger, jobId);
+    if (fetchedUsage) {
+      usage = mergeProviderUsage(fetchedUsage, usage);
+    }
+  }
+
+  safeFailJob(jobs, jobId, modality, effectiveError, logger, { providerTask, usage });
+}
+
+function safeFailJob(
+  jobs: JobStore,
+  jobId: string,
+  modality: GenerationModality,
+  error: unknown,
+  logger: Pick<Console, 'info' | 'warn' | 'error'> = console,
+  resolved?: { providerTask?: GenerationProviderTask; usage?: GenerationUsage }
+) {
+  const existing = jobs.get(jobId);
+  if (!existing || existing.cancelled || existing.status === 'cancelled') return;
+  const effectiveError = unwrapProviderFailure(error);
+  const { providerTask, usage } = resolved ?? resolveJobFailureMetadata(existing, effectiveError);
+
+  if (effectiveError instanceof PostGenerationStageError && existing.checkpoint) {
+    if (usage) existing.checkpoint.usage = usage;
+    logger.error(`[job:${jobId}] failed stage=${effectiveError.stage} ${safeErrorMessage(effectiveError.causeError)}`);
     jobs.patch(jobId, {
       status: 'failed',
-      progress: { label: stageFailureLabel(error.stage) },
-      error: publicPostGenFailureMessage(error.stage, error.causeError),
+      progress: { label: stageFailureLabel(effectiveError.stage) },
+      error: publicPostGenFailureMessage(effectiveError.stage, effectiveError.causeError),
       retryable: true,
-      failedStage: error.stage,
-      recovery: buildRecoveryHint(existing.checkpoint)
+      failedStage: effectiveError.stage,
+      checkpoint: existing.checkpoint,
+      recovery: buildRecoveryHint(existing.checkpoint),
+      ...(providerTask ? { providerTask } : {}),
+      ...(usage ? { usage } : {})
     });
     return;
   }
-  logger.error(`[job:${jobId}] failed ${safeErrorMessage(error)}`);
+  logger.error(`[job:${jobId}] failed ${safeErrorMessage(effectiveError)}`);
   const label = generationProgressLabel(modality, 'failed');
   jobs.patch(jobId, {
     status: 'failed',
     progress: { label },
-    error: publicFailureError(modality, error, label),
+    error: publicFailureError(effectiveError, label),
     retryable: false,
     failedStage: undefined,
     recovery: undefined,
     checkpoint: undefined,
-    resumableTask: undefined
+    resumableTask: undefined,
+    ...(providerTask ? { providerTask } : {}),
+    ...(usage ? { usage } : {})
   });
 }
 
@@ -1867,25 +2072,9 @@ function respondKnownError(res: express.Response, error: unknown) {
   res.status(500).json(apiError('Unexpected server error', safeErrorMessage(error)));
 }
 
-function publicFailureError(modality: GenerationModality, error: unknown, fallback: string): string {
-  if (modality !== 'video' || !(error instanceof VideoProviderError)) return fallback;
-  return sanitizePublicFailureDetail(error.publicMessage) || fallback;
-}
-
-function sanitizePublicFailureDetail(value: string): string {
-  return value
-    .trim()
-    .replace(/^Error:\s*/i, '')
-    .replace(/^BytePlus\s+video\s+task\s+failed:\s*/i, '')
-    .replace(/^OpenRouter\s+video\s+(?:task|job)\s+failed:\s*/i, '')
-    .replace(/\b(?:request|trace|task|job|log|event|session)[\s_-]*id\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:-]*["']?/gi, '')
-    .replace(/\b(?:requestId|traceId|taskId|jobId|logId|eventId|sessionId)\b\s*(?:[:=]|\s+)\s*["']?[A-Za-z0-9][A-Za-z0-9._:-]*["']?/gi, '')
-    .replace(/\(\s*\)/g, '')
-    .replace(/\[\s*\]/g, '')
-    .replace(/\s+([,.;:])/g, '$1')
-    .replace(/\s{2,}/g, ' ')
-    .replace(/[\s,;:.-]+$/g, '')
-    .trim();
+function publicFailureError(error: unknown, fallback: string): string {
+  if (!(error instanceof ProviderError)) return fallback;
+  return sanitizeProviderErrorMessage(error.publicMessage, fallback);
 }
 
 function safeErrorMessage(error: unknown): string {

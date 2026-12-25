@@ -346,6 +346,7 @@ export interface Generation {
   retryable?: boolean;
   failedStage?: PostGenerationStage;
   recovery?: JobRecoveryHint;
+  providerTask?: GenerationProviderTask;
   media?: GenerationMedia;
   usage?: GenerationUsage;
   createdAt: string;

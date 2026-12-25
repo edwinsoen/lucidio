@@ -1,5 +1,13 @@
 import type { CatalogValue, ModelCatalogEntry } from '../modelCatalog.js';
 import type { GenerationUsage } from '../contracts.js';
+import { ProviderError, type ProviderErrorOptions } from './providerError.js';
+
+export class ImageProviderError extends ProviderError {
+  constructor(publicMessage: string, options?: ProviderErrorOptions) {
+    super(publicMessage, options);
+    this.name = 'ImageProviderError';
+  }
+}
 
 export interface ImageReferenceInput { id: string; url: string }
 export interface ImageGenerationInput {

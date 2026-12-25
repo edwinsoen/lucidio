@@ -55,6 +55,7 @@ export function useStudio() {
     hydrated: ui.hydrated,
     isAuthorized: auth.isAuthorized,
     onAuthFailure: auth.handleAuthFailure,
+    onJobTerminated: providerQuotas.scheduleRefresh,
     dispatchStudio,
     dispatchUi
   });

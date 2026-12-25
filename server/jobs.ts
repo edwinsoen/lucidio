@@ -11,6 +11,7 @@ import type {
   StoredMediaAsset
 } from './contracts.js';
 import type { CompletedImageTask } from './provider/imageAdapter.js';
+import { mergeProviderUsage } from './provider/usage.js';
 import type { CompletedVideoTask } from './provider/videoAdapter.js';
 
 type JobListener = () => void;
@@ -72,6 +73,8 @@ export interface JobRecord {
   retryable?: boolean;
   failedStage?: PostGenerationStage;
   recovery?: JobRecoveryHint;
+  providerTask?: GenerationProviderTask;
+  usage?: GenerationUsage;
   result?: { media: GenerationMedia; usage?: GenerationUsage };
   /** Server-internal post-generation checkpoint; never serialized to API responses. */
   checkpoint?: JobCheckpoint;
@@ -152,16 +155,34 @@ export class JobStore {
 
   list(): JobRecord[] { return [...this.jobs.values()]; }
 
-  cancel(id: string): JobRecord {
+  cancel(id: string, usage?: GenerationUsage): JobRecord {
     const existing = this.jobs.get(id);
     if (!existing) {
       const now = new Date().toISOString();
-      const job: JobRecord = { id, status: 'cancelled', progress: { label: 'Cancelled' }, createdAt: now, updatedAt: now, cancelled: true };
+      const job: JobRecord = {
+        id,
+        status: 'cancelled',
+        progress: { label: 'Cancelled' },
+        ...(usage ? { usage } : {}),
+        createdAt: now,
+        updatedAt: now,
+        cancelled: true
+      };
       this.jobs.set(id, job);
       this.saveToDisk();
       return job;
     }
     if (existing.status !== 'complete' && existing.status !== 'failed') {
+      const preservedProviderTask = existing.providerTask
+        ?? existing.recovery?.providerTask
+        ?? (existing.checkpoint?.modality === 'video' ? existing.checkpoint.completedTask.providerTask : undefined);
+      const preservedUsage = mergeProviderUsage(usage, existing.usage ?? existing.checkpoint?.usage);
+      if (existing.status === 'cancelled') {
+        if (preservedUsage && JSON.stringify(preservedUsage) !== JSON.stringify(existing.usage)) {
+          this.patch(id, { usage: preservedUsage });
+        }
+        return this.jobs.get(id)!;
+      }
       this.patch(id, {
         status: 'cancelled',
         cancelled: true,
@@ -170,7 +191,9 @@ export class JobStore {
         failedStage: undefined,
         recovery: undefined,
         checkpoint: undefined,
-        resumableTask: undefined
+        resumableTask: undefined,
+        ...(preservedProviderTask ? { providerTask: preservedProviderTask } : {}),
+        ...(preservedUsage ? { usage: preservedUsage } : {})
       });
     }
     return this.jobs.get(id)!;
@@ -218,6 +241,8 @@ export class JobStore {
     if (job.retryable !== undefined) payload.retryable = job.retryable;
     if (job.failedStage !== undefined) payload.failedStage = job.failedStage;
     if (job.recovery !== undefined) payload.recovery = job.recovery;
+    if (job.providerTask !== undefined) payload.providerTask = job.providerTask;
+    if (job.usage !== undefined) payload.usage = job.usage;
     return payload;
   }
 
@@ -280,12 +305,12 @@ export class JobStore {
     }
   }
 
-  private isExpiredForDisk(job: Pick<JobRecord, 'status' | 'retryable' | 'updatedAt'>, now: number): boolean {
+  private isExpiredForDisk(job: Pick<JobRecord, 'status' | 'retryable' | 'updatedAt' | 'cancelled'>, now: number): boolean {
     const updatedMs = Date.parse(job.updatedAt);
     if (!Number.isFinite(updatedMs)) return false;
     const age = now - updatedMs;
     if (job.status === 'failed' && job.retryable) return age > this.retryableRetentionMs;
-    if (job.status === 'complete' || job.status === 'failed' || job.status === 'cancelled') return age > this.terminalRetentionMs;
+    if (job.status === 'complete' || job.status === 'failed' || job.status === 'cancelled' || job.cancelled) return age > this.terminalRetentionMs;
     return false;
   }
 

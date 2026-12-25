@@ -13,7 +13,7 @@ import { loadModelCatalog } from '../modelCatalog.js';
 import { ProviderConfigError, endpointIdForModel, hasConfiguredEndpointMapping, type ProviderConfig } from '../providerConfig.js';
 import { BytePlusImageAdapter } from '../provider/byteplusImageAdapter.js';
 import { BytePlusVideoAdapter } from '../provider/byteplusVideoAdapter.js';
-import type { ImageGenerationAdapter } from '../provider/imageAdapter.js';
+import { ImageProviderError, type ImageGenerationAdapter } from '../provider/imageAdapter.js';
 import { VideoProviderError, type VideoGenerationAdapter } from '../provider/videoAdapter.js';
 import { InvalidMediaError, type VideoPreprocessor } from '../provider/videoPreprocessing.js';
 import { BytePlusTosStorageAdapter } from '../storage/byteplusTosStorage.js';
@@ -314,6 +314,22 @@ describe('adapter error context', () => {
     const adapter = new BytePlusImageAdapter({ baseUrl: 'https://ark.example.test', apiKeyEnv: 'TEST_MODELARK_API_KEY', modelEndpointIds: {} }, fetchImpl);
     const result = await adapter.generate({ model: flash, endpointId: 'ep-flash', prompt: 'hello', params: { output_format: 'png' }, references: [] });
     assert.equal(result.contentType, 'image/png');
+  });
+
+  it('throws sanitized ImageProviderError with usage when BytePlus image generation rejects a prompt', async () => {
+    process.env.TEST_MODELARK_API_KEY = 'test-key';
+    const fetchImpl: typeof fetch = async () => jsonResponse({
+      error: { message: 'Prompt blocked by safety policy. Request id: req_bp_img_1' },
+      usage: { prompt_tokens: 12, total_tokens: 12 }
+    }, 400);
+    const adapter = new BytePlusImageAdapter({ baseUrl: 'https://ark.example.test', apiKeyEnv: 'TEST_MODELARK_API_KEY', modelEndpointIds: {} }, fetchImpl);
+    await assert.rejects(
+      adapter.generate({ model: imageModel, endpointId: 'ep-test', prompt: 'blocked', params: {}, references: [] }),
+      (error: unknown) => error instanceof ImageProviderError
+        && error.publicMessage === 'Prompt blocked by safety policy'
+        && error.usage?.inputTokens === 12
+        && error.usage?.totalTokens === 12
+    );
   });
 
   it('wraps TOS upload network failures with actionable context', async () => {
@@ -1465,34 +1481,59 @@ describe('generation routes', () => {
     await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
   });
 
-  it('returns sanitized vendor details for failed video jobs', async () => {
+  it('returns sanitized vendor details and usage for failed video and image jobs', async () => {
+    const routeImageAdapter: ImageGenerationAdapter = {
+      async generate() {
+        throw new ImageProviderError('Prompt violates image safety guidelines. Request ID: req_img_1', {
+          usage: { inputTokens: 15, outputTokens: 0, totalTokens: 15 }
+        });
+      }
+    };
     const routeVideoAdapter: VideoGenerationAdapter = {
       async generate() {
         throw new VideoProviderError('Prompt violates the content policy. Request ID: req_123 task_id=task_456');
       }
     };
-    const app = createTestApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter, videoAdapter: routeVideoAdapter, storageAdapter, logger: testLogger, production: false });
+    const app = createTestApp({ catalog, config: testConfig({ includeVideo: true }), imageAdapter: routeImageAdapter, videoAdapter: routeVideoAdapter, storageAdapter, logger: testLogger, production: false });
     const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
     const address = tempServer.address();
     assert(address && typeof address === 'object');
-    const response = await fetch(`http://127.0.0.1:${address.port}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(videoPayload()) });
-    assert.equal(response.status, 202);
-    const accepted = await response.json() as { jobId: string };
-    type FailureStatus = { status: string; error?: string; progress?: { label?: string } };
-    let status: FailureStatus | null = null;
-    for (let i = 0; i < 20; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      status = await (await fetch(`http://127.0.0.1:${address.port}/api/generate/${accepted.jobId}/status`)).json() as FailureStatus;
-      if (status.status === 'failed') break;
+    type FailureStatus = { status: string; error?: string; retryable?: boolean; progress?: { label?: string }; usage?: { inputTokens: number; outputTokens: number; totalTokens: number } };
+    try {
+      const response = await fetch(`http://127.0.0.1:${address.port}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(videoPayload()) });
+      assert.equal(response.status, 202);
+      const accepted = await response.json() as { jobId: string };
+      let status: FailureStatus | null = null;
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        status = await (await fetch(`http://127.0.0.1:${address.port}/api/generate/${accepted.jobId}/status`)).json() as FailureStatus;
+        if (status.status === 'failed') break;
+      }
+      assert.equal(status?.status, 'failed');
+      assert.equal(status?.progress?.label, 'Failed to generate video');
+      assert.equal(status?.error, 'Prompt violates the content policy');
+      assert.equal(status?.retryable, false);
+      assert.doesNotMatch(JSON.stringify(status), /req_123|task_456|Request ID|task_id/);
+      const retryRejected = await fetch(`http://127.0.0.1:${address.port}/api/generate/${accepted.jobId}/retry`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      assert.equal(retryRejected.status, 400);
+
+      const imageResponse = await fetch(`http://127.0.0.1:${address.port}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(validPayload()) });
+      assert.equal(imageResponse.status, 202);
+      const imageAccepted = await imageResponse.json() as { jobId: string };
+      let imageStatus: FailureStatus | null = null;
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        imageStatus = await (await fetch(`http://127.0.0.1:${address.port}/api/generate/${imageAccepted.jobId}/status`)).json() as FailureStatus;
+        if (imageStatus.status === 'failed') break;
+      }
+      assert.equal(imageStatus?.status, 'failed');
+      assert.equal(imageStatus?.progress?.label, 'Failed to generate image');
+      assert.equal(imageStatus?.error, 'Prompt violates image safety guidelines');
+      assert.deepEqual(imageStatus?.usage, { inputTokens: 15, outputTokens: 0, totalTokens: 15 });
+      assert.doesNotMatch(JSON.stringify(imageStatus), /req_img_1|Request ID/);
+    } finally {
+      await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
     }
-    assert.equal(status?.status, 'failed');
-    assert.equal(status?.progress?.label, 'Failed to generate video');
-    assert.equal(status?.error, 'Prompt violates the content policy');
-    assert.equal((status as { retryable?: boolean })?.retryable, false);
-    assert.doesNotMatch(JSON.stringify(status), /req_123|task_456|Request ID|task_id/);
-    const retryRejected = await fetch(`http://127.0.0.1:${address.port}/api/generate/${accepted.jobId}/retry`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
-    assert.equal(retryRejected.status, 400);
-    await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
   });
 
   it('runs a mocked video job through MP4 and thumbnail object metadata', async () => {
@@ -2097,6 +2138,13 @@ describe('generation routes', () => {
     try {
       const store1 = new JobStore({ persistPath, logger: testLogger });
       const orphanedQueued = store1.create({ modality: 'image', modelId: imageModel.id, keyPrefix: 'generations' });
+      const midCancelRunning = store1.create({
+        modality: 'video',
+        modelId: videoModel.id,
+        status: 'running',
+        cancelled: true,
+        providerTask: { provider: 'openrouter', taskId: 'gen-vid-mid-cancel', modelId: videoModel.id }
+      });
 
       const firstVideoAdapter: VideoGenerationAdapter = {
         async generate() { throw new Error('staged path should be used'); },
@@ -2173,7 +2221,7 @@ describe('generation routes', () => {
       assert(addr2 && typeof addr2 === 'object');
       const root2 = `http://127.0.0.1:${addr2.port}`;
 
-      type CompleteStatus = { status: string; retryable?: boolean; result?: { media?: { key: string; providerTask?: { taskId: string } } } };
+      type CompleteStatus = { status: string; retryable?: boolean; providerTask?: { taskId: string }; result?: { media?: { key: string; providerTask?: { taskId: string } } } };
       let finalStatus: CompleteStatus | null = null;
       for (let i = 0; i < 30; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 30));
@@ -2187,6 +2235,10 @@ describe('generation routes', () => {
       const queuedAfterRestart = await (await fetch(`${root2}/api/generate/${orphanedQueued.id}/status`)).json() as CompleteStatus;
       assert.equal(queuedAfterRestart.status, 'failed');
       assert.equal(queuedAfterRestart.retryable, false);
+
+      const midCancelAfterRestart = await (await fetch(`${root2}/api/generate/${midCancelRunning.id}/status`)).json() as CompleteStatus;
+      assert.equal(midCancelAfterRestart.status, 'cancelled');
+      assert.equal(midCancelAfterRestart.providerTask?.taskId, 'gen-vid-mid-cancel');
 
       await new Promise<void>((resolve, reject) => server2.close((error) => error ? reject(error) : resolve()));
     } finally {
@@ -2783,6 +2835,241 @@ describe('generation routes', () => {
       await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
       if (prevKey === undefined) delete process.env.TEST_OPENROUTER_API_KEY;
       else process.env.TEST_OPENROUTER_API_KEY = prevKey;
+    }
+  });
+
+  it('checks generation cost and exposes providerTask and usage when a video job fails, retries, or is cancelled', async () => {
+    const usageLookups: string[] = [];
+    let mode: 'fail_after_task' | 'postgen_fail_and_retry' | 'refresh_provider_error' | 'cancel_inflight' = 'fail_after_task';
+    let allowStorageUploads = false;
+
+    const routeVideoAdapter: VideoGenerationAdapter = {
+      async generate() {
+        throw new Error('unused when generateTask is implemented');
+      },
+      async generateTask(input) {
+        if (mode === 'fail_after_task') {
+          input.onTaskCreated?.('gen-vid-fail-lookup-1');
+          throw new VideoProviderError('Upstream video model rejected the input.');
+        }
+        if (mode === 'cancel_inflight') {
+          input.onTaskCreated?.('gen-vid-cancel-lookup-1');
+          await new Promise<void>((resolve) => {
+            input.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+          throw new Error('aborted');
+        }
+        if (mode === 'refresh_provider_error') {
+          input.onTaskCreated?.('gen-vid-refresh-fail-1');
+          return {
+            providerTask: { provider: 'openrouter', taskId: 'gen-vid-refresh-fail-1', modelId: input.model.id },
+            videoSource: { kind: 'url', url: 'https://openrouter.example.test/expired.mp4' },
+            thumbnailSource: { kind: 'extract_from_video' }
+          };
+        }
+        input.onTaskCreated?.('gen-vid-postgen-1');
+        return {
+          providerTask: { provider: 'openrouter', taskId: 'gen-vid-postgen-1', modelId: input.model.id },
+          videoSource: { kind: 'inline', bytes: Buffer.from('fake mp4'), contentType: 'video/mp4' },
+          thumbnailSource: { kind: 'extract_from_video' },
+          durationSeconds: 5
+        };
+      },
+      async downloadVideo(task) {
+        if (task.videoSource.kind === 'inline') {
+          return { bytes: task.videoSource.bytes, contentType: 'video/mp4', durationSeconds: task.durationSeconds };
+        }
+        throw new HttpStatusError('Signed video URL expired', 403);
+      },
+      async prepareThumbnail() {
+        return { bytes: Buffer.from('fake jpg'), contentType: 'image/jpeg' };
+      },
+      async refreshCompletedTask(taskId, modelId) {
+        throw new VideoProviderError('Video output removed by provider safety check.', {
+          providerTask: { provider: 'openrouter', taskId, modelId },
+          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.42 },
+          usageChecked: true
+        });
+      },
+      async fetchGenerationUsage(generationId) {
+        usageLookups.push(generationId);
+        if (generationId === 'gen-vid-fail-lookup-1') {
+          return { found: true, usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.32 } };
+        }
+        if (generationId === 'gen-vid-postgen-1') {
+          return { found: true, usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.96 } };
+        }
+        if (generationId === 'gen-vid-cancel-lookup-1') {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return { found: true, usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.18 } };
+        }
+        return { found: false };
+      }
+    };
+
+    const toggleableStorage: ObjectStorageAdapter = {
+      async putObject(input: PutObjectInput) {
+        if (!allowStorageUploads) throw new HttpStatusError('TOS unavailable', 503);
+        return {
+          provider: 'byteplus-tos',
+          key: input.key,
+          contentType: input.contentType,
+          size: input.body.length,
+          createdAt: new Date().toISOString(),
+          bucket: 'lucidio-test',
+          region: 'test-region'
+        };
+      },
+      async getObject() { throw new Error('unused'); },
+      async presignGet() { throw new Error('unused'); }
+    };
+
+    const openRouterModel = catalog.models.find((m) => m.provider === 'openrouter' && m.modality === 'video')!;
+    const openRouterVideoPayload = () => videoPayload({
+      modelId: openRouterModel.id,
+      ratio: openRouterModel.capabilities.aspectRatios?.[0] ?? '16:9',
+      res: openRouterModel.capabilities.resolutions?.[0] ?? '720p',
+      length: openRouterModel.capabilities.durationSeconds?.values?.[0] ?? openRouterModel.capabilities.durationSeconds?.minimum ?? 5,
+      fps: openRouterModel.capabilities.frameRates?.[0] ?? 24
+    });
+
+    const app = createTestApp({
+      catalog,
+      config: testConfig({ includeVideo: true, includeOpenRouter: true }),
+      imageAdapter,
+      videoAdapter: routeVideoAdapter,
+      storageAdapter: toggleableStorage,
+      logger: testLogger,
+      retryPolicy: noRetryPolicy,
+      mediaRetryPolicy: noRetryPolicy,
+      production: false
+    });
+    const tempServer = await new Promise<Server>((resolve) => { const s = app.listen(0, () => resolve(s)); });
+    const address = tempServer.address();
+    assert(address && typeof address === 'object');
+    const root = `http://127.0.0.1:${address.port}`;
+
+    type StatusWithCost = {
+      status: string;
+      error?: string;
+      retryable?: boolean;
+      providerTask?: { provider: string; taskId: string; modelId: string };
+      usage?: { costUsd?: number; totalTokens: number };
+      result?: { usage?: { costUsd?: number; totalTokens: number } };
+    };
+
+    try {
+      // 1. Provider failure after task creation triggers fetchGenerationUsage and returns error + providerTask + usage.
+      mode = 'fail_after_task';
+      const failAccepted = await (await fetch(`${root}/api/generate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(openRouterVideoPayload())
+      })).json() as { jobId: string };
+      let failStatus: StatusWithCost | null = null;
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        failStatus = await (await fetch(`${root}/api/generate/${failAccepted.jobId}/status`)).json() as StatusWithCost;
+        if (failStatus.status === 'failed') break;
+      }
+      assert.equal(failStatus?.status, 'failed');
+      assert.equal(failStatus?.error, 'Upstream video model rejected the input');
+      assert.equal(failStatus?.providerTask?.taskId, 'gen-vid-fail-lookup-1');
+      assert.equal(failStatus?.usage?.costUsd, 0.32);
+      assert(usageLookups.includes('gen-vid-fail-lookup-1'));
+
+      // 2. Post-generation upload failure backfills missing usage onto checkpoint and preserves it through manual retry completion.
+      mode = 'postgen_fail_and_retry';
+      allowStorageUploads = false;
+      const postgenAccepted = await (await fetch(`${root}/api/generate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(openRouterVideoPayload())
+      })).json() as { jobId: string };
+      let postgenStatus: StatusWithCost | null = null;
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        postgenStatus = await (await fetch(`${root}/api/generate/${postgenAccepted.jobId}/status`)).json() as StatusWithCost;
+        if (postgenStatus.status === 'failed') break;
+      }
+      assert.equal(postgenStatus?.status, 'failed');
+      assert.equal(postgenStatus?.retryable, true);
+      assert.equal(postgenStatus?.providerTask?.taskId, 'gen-vid-postgen-1');
+      assert.equal(postgenStatus?.usage?.costUsd, 0.96);
+
+      allowStorageUploads = true;
+      const retryRes = await fetch(`${root}/api/generate/${postgenAccepted.jobId}/retry`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}'
+      });
+      assert.equal(retryRes.status, 202);
+      let completedStatus: StatusWithCost | null = null;
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        completedStatus = await (await fetch(`${root}/api/generate/${postgenAccepted.jobId}/status`)).json() as StatusWithCost;
+        if (completedStatus.status === 'complete') break;
+      }
+      assert.equal(completedStatus?.status, 'complete');
+      assert.equal(completedStatus?.usage?.costUsd, 0.96);
+      assert.equal(completedStatus?.result?.usage?.costUsd, 0.96);
+
+      // 3. URL-expiry refresh throwing VideoProviderError unwraps into a terminal provider failure with error and usage.
+      mode = 'refresh_provider_error';
+      const refreshAccepted = await (await fetch(`${root}/api/generate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(openRouterVideoPayload())
+      })).json() as { jobId: string };
+      let refreshStatus: StatusWithCost | null = null;
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        refreshStatus = await (await fetch(`${root}/api/generate/${refreshAccepted.jobId}/status`)).json() as StatusWithCost;
+        if (refreshStatus.status === 'failed') break;
+      }
+      assert.equal(refreshStatus?.status, 'failed');
+      assert.equal(refreshStatus?.retryable, false);
+      assert.equal(refreshStatus?.error, 'Video output removed by provider safety check');
+      assert.equal(refreshStatus?.usage?.costUsd, 0.42);
+
+      // 4. Concurrent cancel requests (including one arriving after runner abort deletes activeJobs)
+      // deduplicate the usage lookup and keep SSE open until the terminal cancelled event includes usage.
+      mode = 'cancel_inflight';
+      const cancelAccepted = await (await fetch(`${root}/api/generate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(openRouterVideoPayload())
+      })).json() as { jobId: string };
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        const running = await (await fetch(`${root}/api/generate/${cancelAccepted.jobId}/status`)).json() as StatusWithCost;
+        if (running.providerTask?.taskId === 'gen-vid-cancel-lookup-1') break;
+      }
+      const ssePromise = fetch(`${root}/api/generate/${cancelAccepted.jobId}/events`).then((res) => res.text());
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const cancelReq1 = fetch(`${root}/api/generate/${cancelAccepted.jobId}/cancel`, { method: 'POST' });
+      // Delay the second cancel slightly so the aborted runner settles and removes activeJobs while lookup is still in flight.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const cancelReq2 = fetch(`${root}/api/generate/${cancelAccepted.jobId}/cancel`, { method: 'POST' });
+      const [cancelRes1, cancelRes2, sseBody] = await Promise.all([cancelReq1, cancelReq2, ssePromise]);
+      assert.equal(cancelRes1.status, 200);
+      assert.equal(cancelRes2.status, 200);
+      const sseEvents = sseBody
+        .split('\n\n')
+        .map((block) => block.split('\n').find((line) => line.startsWith('data: '))?.slice(6))
+        .filter((line): line is string => Boolean(line))
+        .map((line) => JSON.parse(line) as StatusWithCost);
+      const terminalSseEvent = sseEvents.at(-1);
+      assert.equal(terminalSseEvent?.status, 'cancelled');
+      assert.equal(terminalSseEvent?.providerTask?.taskId, 'gen-vid-cancel-lookup-1');
+      assert.equal(terminalSseEvent?.usage?.costUsd, 0.18);
+      const cancelStatus = await (await fetch(`${root}/api/generate/${cancelAccepted.jobId}/status`)).json() as StatusWithCost;
+      assert.equal(cancelStatus?.status, 'cancelled');
+      assert.equal(cancelStatus?.providerTask?.taskId, 'gen-vid-cancel-lookup-1');
+      assert.equal(cancelStatus?.usage?.costUsd, 0.18);
+      assert.equal(usageLookups.filter((id) => id === 'gen-vid-cancel-lookup-1').length, 1);
+    } finally {
+      await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
     }
   });
 });

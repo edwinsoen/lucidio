@@ -2,8 +2,8 @@ import type { GeminiConfig } from '../providerConfig.js';
 import type { CatalogValue } from '../modelCatalog.js';
 import { DEFAULT_CONNECT_RETRY_POLICY, DEFAULT_POLL_RETRY_POLICY, isPreConnectError, isTransientError, withRetry } from '../retry.js';
 import { normalizeProviderUsage } from './usage.js';
-import type { ImageGenerationAdapter, ImageGenerationInput, ImageGenerationResult } from './imageAdapter.js';
-import { asRecord, fetchInlineData, geminiAuthHeaders, geminiFetch, parseJson, safeNetworkError, safeProviderError, stringField } from './geminiShared.js';
+import { ImageProviderError, type ImageGenerationAdapter, type ImageGenerationInput, type ImageGenerationResult } from './imageAdapter.js';
+import { asRecord, fetchInlineData, geminiAuthHeaders, geminiFetch, isFailureStatus, parseJson, safeNetworkError, safeProviderError, safeProviderErrorMessage, stringField } from './geminiShared.js';
 
 const DEFAULT_OUTPUT_MIME = 'image/jpeg';
 const SUPPORTED_OUTPUT_MIME = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -57,11 +57,20 @@ export class GeminiImageAdapter implements ImageGenerationAdapter {
     }
 
     const parsed = await parseJson(response);
-    if (!response.ok) throw new Error(safeProviderError(response.status, parsed));
+    const root = asRecord(parsed);
+    const usage = normalizeProviderUsage(root?.usage ?? root?.usageMetadata);
+    if (!response.ok) {
+      throw new ImageProviderError(safeProviderError(response.status, parsed), { usage });
+    }
+
+    const status = stringField(root, ['status', 'state']);
+    const errorMessage = stringField(asRecord(root?.error), ['message']) ?? stringField(root, ['error_message']);
+    if (isFailureStatus(status) || errorMessage) {
+      throw new ImageProviderError(safeProviderErrorMessage(errorMessage || status || 'Gemini image generation failed.'), { usage });
+    }
 
     const image = extractImage(parsed);
     if (!image) throw new Error('Gemini image response did not contain image data.');
-    const usage = normalizeProviderUsage(asRecord(parsed)?.usage ?? asRecord(parsed)?.usageMetadata);
     return { bytes: Buffer.from(image.data, 'base64'), contentType: normalizeImageMime(image.mimeType), usage };
   }
 }

@@ -76,18 +76,29 @@ test('extracts nested cost_details.upstream_inference_cost', () => {
   });
 });
 
-test('merges partial primary usage with fallback OpenRouter generation stats', () => {
-  const merged = mergeProviderUsage(
-    { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, isByok: true },
+test('merges partial primary usage with fallback OpenRouter generation stats without clobbering positive costs with $0', () => {
+  const byokMerged = mergeProviderUsage(
+    { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, isByok: true, upstreamCostUsd: 0 },
     { inputTokens: 12, outputTokens: 30, totalTokens: 42, costUsd: 0.01, upstreamCostUsd: 0.5 }
   );
-  assert.deepEqual(merged, {
+  assert.deepEqual(byokMerged, {
     inputTokens: 12,
     outputTokens: 30,
     totalTokens: 42,
     costUsd: 0,
     isByok: true,
     upstreamCostUsd: 0.5
+  });
+
+  const nonByokZeroDoesNotClobber = mergeProviderUsage(
+    { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 },
+    { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.45 }
+  );
+  assert.deepEqual(nonByokZeroDoesNotClobber, {
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    costUsd: 0.45
   });
 });
 

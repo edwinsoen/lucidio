@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { generationFailureDetail, generationFailureLabel, generationProgressLabel, storedMediaAssetPayload } from './generationMedia';
+import { generationFailureDetail, generationFailureLabel, generationFailureMessage, generationProgressLabel, storedMediaAssetPayload } from './generationMedia';
 import type { GenerationMedia } from '../types';
 
 describe('generation media helpers', () => {
@@ -51,6 +51,22 @@ describe('generation media helpers', () => {
       }),
       'Prompt violates the content policy'
     );
+    assert.equal(
+      generationFailureMessage({
+        type: 'video',
+        error: 'OpenRouter video job failed: Insufficient credits on upstream provider. generation_id: gen-123'
+      }),
+      'Insufficient credits on upstream provider'
+    );
+    assert.equal(
+      generationFailureMessage({
+        type: 'image',
+        error: 'BytePlus image generation failed: Prompt contains prohibited terms. request_id=req_9'
+      }),
+      'Prompt contains prohibited terms'
+    );
+    assert.equal(generationFailureMessage({ type: 'image', error: 'Failed to generate image' }), '');
+    assert.equal(generationFailureMessage({ type: 'video', error: undefined }), '');
   });
 
   it('formats retryable post-generation failure and progress labels distinctly from generation failures', () => {

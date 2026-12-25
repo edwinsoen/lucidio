@@ -1,8 +1,10 @@
 import type { CatalogValue, ModelCatalogEntry, ModelProvider } from '../modelCatalog.js';
 import type { GenerationMediaKind, GenerationProviderTask, GenerationUsage, VideoReferenceIntent } from '../contracts.js';
 
-export class VideoProviderError extends Error {
-  constructor(readonly publicMessage: string, options?: ErrorOptions) {
+import { ProviderError, type ProviderErrorOptions } from './providerError.js';
+
+export class VideoProviderError extends ProviderError {
+  constructor(publicMessage: string, options?: ProviderErrorOptions) {
     super(publicMessage, options);
     this.name = 'VideoProviderError';
   }
@@ -53,5 +55,6 @@ export interface VideoGenerationAdapter {
   refreshCompletedTask?(taskId: string, modelId: string, signal?: AbortSignal): Promise<CompletedVideoTask>;
   downloadVideo?(task: CompletedVideoTask, signal?: AbortSignal): Promise<{ bytes: Buffer; contentType: 'video/mp4'; durationSeconds?: number }>;
   prepareThumbnail?(task: CompletedVideoTask, videoBytes: Buffer | undefined, signal?: AbortSignal): Promise<{ bytes: Buffer; contentType: 'image/jpeg' | 'image/png' | 'image/webp'; width?: number; height?: number }>;
+  fetchGenerationUsage?(generationId: string, signal?: AbortSignal): Promise<{ found: boolean; usage?: GenerationUsage }>;
   cancel?(taskId: string): Promise<void>;
 }
