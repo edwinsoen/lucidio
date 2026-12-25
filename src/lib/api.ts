@@ -30,6 +30,7 @@ export interface GenerateStatusResponse {
   updatedAt: string;
 }
 export interface PresignResponse { ok: true; url: string; expiresAt: string; contentType?: string; filename?: string; }
+export interface OpenRouterGenerationUsageResponse { ok: true; id: string; found: boolean; usage?: GenerationUsage; }
 export interface ApiErrorPayload { ok?: false; error?: string; details?: string; code?: string; }
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -125,6 +126,9 @@ export const api = {
   },
   eventsUrl(jobId: string) {
     return `/api/generate/${encodeURIComponent(jobId)}/events`;
+  },
+  openRouterGenerationUsage(generationId: string) {
+    return jsonFetch<OpenRouterGenerationUsageResponse>(`/api/openrouter/generations/${encodeURIComponent(generationId)}/usage`);
   },
   presign(payload: { key: string; purpose: 'preview' | 'download'; filename?: string; contentType?: string; assetRole?: PresignAssetRole }) {
     return jsonFetch<PresignResponse>('/api/media/presign', { method: 'POST', body: JSON.stringify(payload) });

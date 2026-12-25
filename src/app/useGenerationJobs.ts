@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef } from 'react';
-import type { AppState, Generation, GenerationReferenceSelection, ModelCatalog, ReferenceMedia } from '../types';
+import type { AppState, Generation, GenerationReferenceSelection, GenerationUsage, ModelCatalog, ModelProvider, OutputMode, ReferenceMedia } from '../types';
 import { api, type GenerateStatusResponse } from '../lib/api';
 import { PALS } from '../lib/data';
 import { isAudioAsset, isImageAsset, isVideoAsset, MAX_TOTAL_AUDIO_REFERENCE_BYTES, postGenerationStageProgressLabel, storedMediaAssetPayload } from '../lib/generationMedia';
 import { activeTaskForControls, activeTaskRule, modeLabel, modelById, resolveExtensionOptions, supportsAudioReference, supportsLocalReferenceUpload } from '../lib/modelCatalog';
 import { notifyGenerationComplete, requestGenerationNotificationPermission } from '../lib/notifications';
-import { recordUsage } from '../lib/usageMeter';
+import { isValidCost, recordUsage } from '../lib/usageMeter';
 import { defaultReferenceIntent, referenceIntentOptions, resolveReferenceIntent, validateVideoReferenceCombination } from '../lib/referenceIntents';
 import { ClientHttpError } from '../lib/retry';
 import { nextSequence, queuedGenerationFromControls, type StudioAction } from '../state/studioReducer';
@@ -14,6 +14,57 @@ import type { UiAction } from '../state/uiReducer';
 
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 5_000;
+const OPENROUTER_GEN_ID_RE = /^gen-[0-9A-Za-z_-]+$/;
+
+function isOpenRouterGenId(value: string | undefined): value is string {
+  return Boolean(value && value.length <= 128 && OPENROUTER_GEN_ID_RE.test(value));
+}
+
+function needsOpenRouterCostLookup(usage: GenerationUsage | undefined): boolean {
+  return !isValidCost(usage?.costUsd) || Boolean(usage?.isByok && !isValidCost(usage.upstreamCostUsd));
+}
+
+function mergeClientUsage(incoming: GenerationUsage, existing: GenerationUsage | undefined): GenerationUsage {
+  if (!existing) return incoming;
+  const inputTokens = incoming.inputTokens || existing.inputTokens;
+  const outputTokens = incoming.outputTokens || existing.outputTokens;
+  const totalTokens = incoming.totalTokens || existing.totalTokens || (inputTokens + outputTokens);
+  const costUsd = isValidCost(incoming.costUsd) ? incoming.costUsd : isValidCost(existing.costUsd) ? existing.costUsd : undefined;
+  const upstreamCostUsd = isValidCost(incoming.upstreamCostUsd)
+    ? incoming.upstreamCostUsd
+    : isValidCost(existing.upstreamCostUsd)
+      ? existing.upstreamCostUsd
+      : undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(incoming.isByok || existing.isByok ? { isByok: true } : {}),
+    ...(upstreamCostUsd !== undefined ? { upstreamCostUsd } : {})
+  };
+}
+
+function persistUsageRecord(input: {
+  jobId: string;
+  modelId: string;
+  mode: OutputMode;
+  provider?: ModelProvider;
+  usage?: GenerationUsage;
+  createdAt: string;
+}): void {
+  void recordUsage({
+    jobId: input.jobId,
+    modelId: input.modelId,
+    mode: input.mode,
+    provider: input.provider,
+    inputTokens: input.usage?.inputTokens ?? 0,
+    outputTokens: input.usage?.outputTokens ?? 0,
+    totalTokens: input.usage?.totalTokens ?? 0,
+    costUsd: input.usage?.costUsd,
+    createdAt: input.createdAt
+  }).catch(() => undefined);
+}
 
 function failureLabel(mode: 'image' | 'video' | undefined): string {
   return `Failed to generate ${mode ?? 'image'}`;
@@ -44,12 +95,19 @@ export function useGenerationJobs({
 }) {
   const genIndexRef = useRef(genIndex);
   genIndexRef.current = genIndex;
+  const modelCatalogRef = useRef(modelCatalog);
+  modelCatalogRef.current = modelCatalog;
   const isAuthorizedRef = useRef(isAuthorized);
   isAuthorizedRef.current = isAuthorized;
 
   const resumedJobs = useRef(new Set<string>());
   const seenInIndex = useRef(new Set<string>());
   const retryingGenerationIds = useRef(new Set<string>());
+  const attemptedCostLookups = useRef(new Set<string>());
+  const syncedCostByGeneration = useRef(new Map<string, number>());
+  const costBackfillRunning = useRef(false);
+  const costBackfillDisabled = useRef(false);
+  const costBackfillRetryAfter = useRef(0);
   const statusStreams = useRef(new Map<string, EventSource>());
   const reconnectTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const reconnectAttempts = useRef(new Map<string, number>());
@@ -88,6 +146,7 @@ export function useGenerationJobs({
       recovery: preserveRecovery ? (status.recovery ?? existing?.recovery) : undefined
     };
     if (status.result?.media) patch.media = status.result.media;
+    if (status.result?.usage) patch.usage = mergeClientUsage(status.result.usage, existing?.usage);
     dispatchStudio({ type: 'patch-generation', generationId, patch });
     if (status.status === 'failed') {
       dispatchUi({ type: 'api-status', apiStatus: status.error || status.progress?.label || failureLabel(jobNotificationMeta.current.get(jobId)?.mode ?? existing?.type) });
@@ -95,17 +154,15 @@ export function useGenerationJobs({
     if (status.status === 'complete' && !notifiedJobs.current.has(jobId)) {
       notifiedJobs.current.add(jobId);
       const meta = jobNotificationMeta.current.get(jobId);
-      if (meta) {
+      const modelId = meta?.modelId ?? existing?.modelId;
+      const mode = meta?.mode ?? existing?.type;
+      if (modelId && mode) {
         const usage = status.result?.usage;
-        void recordUsage({
-          jobId,
-          modelId: meta.modelId,
-          mode: meta.mode,
-          inputTokens: usage?.inputTokens ?? 0,
-          outputTokens: usage?.outputTokens ?? 0,
-          totalTokens: usage?.totalTokens ?? 0,
-          createdAt: new Date().toISOString()
-        }).catch(() => undefined);
+        const provider = status.result?.media.providerTask?.provider
+          ?? existing?.media?.providerTask?.provider
+          ?? modelById(modelCatalogRef.current, modelId)?.provider;
+        if (isValidCost(usage?.costUsd)) syncedCostByGeneration.current.set(generationId, usage.costUsd);
+        persistUsageRecord({ jobId, modelId, mode, provider, usage, createdAt: new Date().toISOString() });
       }
       void notifyGenerationComplete({
         jobId,
@@ -294,6 +351,83 @@ export function useGenerationJobs({
       }
     }
   }, [hydrated, isAuthorized, genIndex, subscribeJob, cleanupJobWatch]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+
+    for (const { generation } of genIndex.values()) {
+      if (generation.media?.providerTask?.provider !== 'openrouter') continue;
+      const costUsd = generation.usage?.costUsd;
+      if (isValidCost(costUsd) && syncedCostByGeneration.current.get(generation.id) !== costUsd) {
+        syncedCostByGeneration.current.set(generation.id, costUsd);
+        persistUsageRecord({
+          jobId: generation.jobId ?? generation.id,
+          modelId: generation.modelId,
+          mode: generation.type,
+          provider: 'openrouter',
+          usage: generation.usage,
+          createdAt: generation.createdAt
+        });
+      }
+    }
+
+    if (!isAuthorized) {
+      attemptedCostLookups.current.clear();
+      costBackfillDisabled.current = false;
+      costBackfillRetryAfter.current = 0;
+      return;
+    }
+
+    if (costBackfillRunning.current || costBackfillDisabled.current || Date.now() < costBackfillRetryAfter.current) return;
+
+    const findNextPending = (): { generation: Generation; lookupId: string } | null => {
+      for (const { generation } of genIndexRef.current.values()) {
+        const providerTask = generation.media?.providerTask;
+        if (providerTask?.provider !== 'openrouter') continue;
+        if (!needsOpenRouterCostLookup(generation.usage)) continue;
+        if (attemptedCostLookups.current.has(generation.id)) continue;
+        const lookupId = [providerTask.generationId, providerTask.taskId].find(isOpenRouterGenId);
+        if (lookupId) return { generation, lookupId };
+      }
+      return null;
+    };
+
+    if (!findNextPending()) return;
+    costBackfillRunning.current = true;
+
+    void (async () => {
+      try {
+        while (!unmountedRef.current && isAuthorizedRef.current && !costBackfillDisabled.current) {
+          const next = findNextPending();
+          if (!next) break;
+          try {
+            const response = await api.openRouterGenerationUsage(next.lookupId);
+            if (unmountedRef.current || !isAuthorizedRef.current) return;
+            attemptedCostLookups.current.add(next.generation.id);
+            if (!response.found || !response.usage) continue;
+            const current = genIndexRef.current.get(next.generation.id)?.generation;
+            if (!current) continue;
+            const merged = mergeClientUsage(response.usage, current.usage);
+            dispatchStudio({ type: 'patch-generation', generationId: current.id, patch: { usage: merged } });
+          } catch (error) {
+            if (unmountedRef.current || !isAuthorizedRef.current) return;
+            if (onAuthFailure(error)) return;
+            if (error instanceof ClientHttpError && error.code === 'provider_config_error') {
+              costBackfillDisabled.current = true;
+              return;
+            }
+            if (!(error instanceof ClientHttpError) || error.status >= 500) {
+              costBackfillRetryAfter.current = Date.now() + 60_000;
+              return;
+            }
+            attemptedCostLookups.current.add(next.generation.id);
+          }
+        }
+      } finally {
+        costBackfillRunning.current = false;
+      }
+    })();
+  }, [hydrated, isAuthorized, genIndex, dispatchStudio, onAuthFailure]);
 
   useEffect(() => {
     unmountedRef.current = false;

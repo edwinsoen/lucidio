@@ -198,6 +198,7 @@ export interface GenerationProviderTask {
   taskId: string;
   modelId: string;
   completedAt?: string;
+  generationId?: string;
 }
 
 export interface GenerationMedia extends StoredMediaAsset {
@@ -210,6 +211,9 @@ export interface GenerationUsage {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  costUsd?: number;
+  isByok?: boolean;
+  upstreamCostUsd?: number;
 }
 
 export interface GenerationReferenceSelection {
@@ -263,6 +267,7 @@ export interface Generation {
   failedStage?: PostGenerationStage;
   recovery?: JobRecoveryHint;
   media?: GenerationMedia;
+  usage?: GenerationUsage;
   createdAt: string;
 }
 

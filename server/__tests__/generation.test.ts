@@ -2637,4 +2637,71 @@ describe('generation routes', () => {
       await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
     }
   });
+
+  it('serves GET /api/openrouter/generations/:id/usage with strict ID validation and OpenRouter cost lookup', async () => {
+    const prevKey = process.env.TEST_OPENROUTER_API_KEY;
+    process.env.TEST_OPENROUTER_API_KEY = 'test-openrouter-secret';
+    const seenAuth: string[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      seenAuth.push(new Headers(init?.headers).get('authorization') ?? '');
+      if (url === 'https://openrouter.example.test/api/v1/generation?id=gen-vid-abc123') {
+        return jsonResponse({ data: { id: 'gen-vid-abc123', total_cost: 0.72, is_byok: false } });
+      }
+      if (url === 'https://openrouter.example.test/api/v1/generation?id=gen-upstream-503') {
+        return jsonResponse({ error: { code: 503, message: 'Overloaded' } }, 503);
+      }
+      return jsonResponse({ error: { code: 404, message: 'Not found' } }, 404);
+    };
+    const app = createTestApp({
+      catalog,
+      config: testConfig({ includeOpenRouter: true }),
+      fetchImpl: mockFetch,
+      logger: testLogger,
+      retryPolicy: noRetryPolicy,
+      mediaRetryPolicy: noRetryPolicy
+    });
+    const tempServer = await new Promise<Server>((resolve) => {
+      const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+    });
+    const addr = tempServer.address();
+    assert.ok(addr && typeof addr === 'object');
+    const url = `http://127.0.0.1:${addr.port}`;
+    try {
+      const okRes = await fetch(`${url}/api/openrouter/generations/gen-vid-abc123/usage`);
+      assert.equal(okRes.status, 200);
+      assert.deepEqual(await okRes.json(), {
+        ok: true,
+        id: 'gen-vid-abc123',
+        found: true,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0.72 }
+      });
+      assert.equal(seenAuth[0], 'Bearer test-openrouter-secret');
+
+      const missingRes = await fetch(`${url}/api/openrouter/generations/gen-missing-1/usage`);
+      assert.equal(missingRes.status, 200);
+      assert.deepEqual(await missingRes.json(), {
+        ok: true,
+        id: 'gen-missing-1',
+        found: false
+      });
+
+      const upstreamRes = await fetch(`${url}/api/openrouter/generations/gen-upstream-503/usage`);
+      assert.equal(upstreamRes.status, 503);
+
+      const invalidRes = await fetch(`${url}/api/openrouter/generations/not-an-openrouter-id/usage`);
+      assert.equal(invalidRes.status, 400);
+
+      delete process.env.TEST_OPENROUTER_API_KEY;
+      const callsBeforeMissingKey = seenAuth.length;
+      const missingKeyRes = await fetch(`${url}/api/openrouter/generations/gen-vid-abc123/usage`);
+      assert.equal(missingKeyRes.status, 500);
+      assert.equal(((await missingKeyRes.json()) as { code?: string }).code, 'provider_config_error');
+      assert.equal(seenAuth.length, callsBeforeMissingKey, 'missing API key must fail immediately without calling OpenRouter');
+    } finally {
+      await new Promise<void>((resolve, reject) => tempServer.close((error) => error ? reject(error) : resolve()));
+      if (prevKey === undefined) delete process.env.TEST_OPENROUTER_API_KEY;
+      else process.env.TEST_OPENROUTER_API_KEY = prevKey;
+    }
+  });
 });

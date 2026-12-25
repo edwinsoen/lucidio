@@ -5,6 +5,7 @@ import type { ResolveMediaUrl } from '../app/useMediaUrls';
 import { fmtDur, palStyle } from '../lib/data';
 import { generationFailureDetail, generationFailureLabel, generationProgressLabel, generationStatusLabel } from '../lib/generationMedia';
 import { activeTaskRule, displayCatalogValue, modelById, modelName, parameterLabel } from '../lib/modelCatalog';
+import { formatCostUsd, isValidCost } from '../lib/usageMeter';
 import { useRecoveringMediaUrl } from '../lib/useRecoveringMediaUrl';
 
 export function PreviewModal({
@@ -133,6 +134,12 @@ export function PreviewModal({
     ...generationParams,
     ...(extensionLabel ? [['Extension reference', extensionLabel]] : []),
     ['Status', generationStatusLabel(generation.status)],
+    ...(isValidCost(generation.usage?.costUsd)
+      ? [['Cost', generation.usage?.isByok ? `${formatCostUsd(generation.usage.costUsd)} (BYOK)` : formatCostUsd(generation.usage.costUsd)]]
+      : []),
+    ...(generation.usage?.isByok && isValidCost(generation.usage.upstreamCostUsd)
+      ? [['Upstream cost', formatCostUsd(generation.usage.upstreamCostUsd)]]
+      : []),
     ...(!omitted.has('seed') ? [['Seed', `#${generation.seed || 'random'}`]] : [])
   ];
 

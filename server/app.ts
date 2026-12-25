@@ -16,7 +16,8 @@ import { BytePlusVideoAdapter } from './provider/byteplusVideoAdapter.js';
 import { GeminiImageAdapter } from './provider/geminiImageAdapter.js';
 import { GeminiVeoAdapter } from './provider/geminiVeoAdapter.js';
 import { GeminiOmniFlashAdapter } from './provider/geminiOmniFlashAdapter.js';
-import { OpenRouterVideoAdapter } from './provider/openRouterVideoAdapter.js';
+import { isOpenRouterGenerationId, OpenRouterVideoAdapter } from './provider/openRouterVideoAdapter.js';
+import { mergeProviderUsage } from './provider/usage.js';
 import type { ImageGenerationAdapter } from './provider/imageAdapter.js';
 import { VideoProviderError, type CompletedVideoTask, type VideoGenerationAdapter, type VideoReferenceInput } from './provider/videoAdapter.js';
 import { defaultVideoPreprocessor, InvalidMediaError, WAV_HEADER_BYTES, type VideoPreprocessor } from './provider/videoPreprocessing.js';
@@ -41,6 +42,7 @@ import {
   DEFAULT_POST_GEN_RETRY_POLICY,
   HttpStatusError,
   isRetryablePostGenError,
+  isTransientError,
   isUrlExpiryHttpStatus,
   withRetry,
   type RetryPolicy
@@ -61,6 +63,7 @@ export interface AppDependencies {
   catalog?: ModelCatalog;
   config?: ProviderConfig;
   auth?: AuthOptions;
+  fetchImpl?: typeof fetch;
   imageAdapter?: ImageGenerationAdapter;
   videoAdapter?: VideoGenerationAdapter;
   videoPreprocessor?: VideoPreprocessor;
@@ -153,7 +156,7 @@ export function createApp(deps: AppDependencies = {}) {
           : new GeminiVeoAdapter(gemini, fetch, { retryPolicy: postGenRetryPolicy });
       }
       case 'openrouter':
-        return new OpenRouterVideoAdapter(openRouterConfigOrThrow(cfg), fetch, { retryPolicy: postGenRetryPolicy });
+        return new OpenRouterVideoAdapter(openRouterConfigOrThrow(cfg), deps.fetchImpl ?? fetch, { retryPolicy: postGenRetryPolicy });
       case 'byteplus':
         return new BytePlusVideoAdapter(byteplusModelArk(cfg), fetch, { retryPolicy: postGenRetryPolicy });
     }
@@ -691,6 +694,48 @@ export function createApp(deps: AppDependencies = {}) {
         .send(thumbnail);
     } catch (error) {
       respondKnownError(res, error);
+    }
+  });
+
+  app.get('/api/openrouter/generations/:id/usage', async (req, res) => {
+    const controller = new AbortController();
+    const abortOnClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    res.on('close', abortOnClose);
+    try {
+      const generationId = req.params.id?.trim() ?? '';
+      if (!isOpenRouterGenerationId(generationId)) {
+        throw new RequestValidationError('Invalid generation ID', 'Expected an OpenRouter generation ID starting with gen-.');
+      }
+      const openRouterCfg = openRouterConfigOrThrow(config());
+      const adapter = new OpenRouterVideoAdapter(openRouterCfg, deps.fetchImpl ?? fetch, { fetchTimeoutMs: 15_000 });
+      const result = await withRetry(
+        () => adapter.fetchGenerationUsage(generationId, controller.signal),
+        { policy: mediaRetryPolicy, signal: controller.signal, isRetryable: (error) => isTransientError(error, controller.signal) }
+      );
+      if (controller.signal.aborted || res.writableEnded) return;
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        id: generationId,
+        found: result.found,
+        ...(result.usage ? { usage: result.usage } : {})
+      });
+    } catch (error) {
+      if (controller.signal.aborted || res.writableEnded) return;
+      if (error instanceof HttpStatusError) {
+        const status = error.status === 429 || error.status === 503 ? 503 : 502;
+        res.status(status).json(apiError('OpenRouter usage lookup unavailable', safeErrorMessage(error), 'upstream_error'));
+        return;
+      }
+      if (error instanceof VideoProviderError) {
+        res.status(502).json(apiError('OpenRouter usage lookup failed', error.publicMessage, 'upstream_error'));
+        return;
+      }
+      respondKnownError(res, error);
+    } finally {
+      res.off('close', abortOnClose);
     }
   });
 
@@ -1439,6 +1484,7 @@ async function finalizeVideoJob(input: {
                 checkpoint.modelId,
                 signal
               );
+              checkpoint.usage = mergeProviderUsage(checkpoint.completedTask.usage, checkpoint.usage);
               return await downloadCheckpointVideo(input.videoAdapter, checkpoint, signal);
             }
             throw error;
@@ -1506,6 +1552,7 @@ async function finalizeVideoJob(input: {
                 checkpoint.modelId,
                 signal
               );
+              checkpoint.usage = mergeProviderUsage(checkpoint.completedTask.usage, checkpoint.usage);
               return await prepareCheckpointThumbnail(input.videoAdapter, checkpoint, signal);
             }
             throw error;
